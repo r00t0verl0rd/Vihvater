@@ -47,6 +47,12 @@ final class App: NSObject, NSApplicationDelegate, NSWindowDelegate, NSPopoverDel
     private var boardInk = NSColor.white
     private var overlayInk = NSColor.systemBlue
     private var toolControl: NSSegmentedControl?
+    private var annotationMenu: NSPopUpButton?
+    private var annotationInput: NSTextField?
+    private var brushSensitivity: CGFloat = 0.5
+    private var brushTrail: CGFloat = 0.45
+    private var annotationText = "Текст"
+    private var brushOptionsPanel: NSPanel?
     private var paperWell: NSColorWell?
     private var sizeMenu: NSPopUpButton?
     private var boardSizeLabel: NSTextField?
@@ -65,7 +71,7 @@ final class App: NSObject, NSApplicationDelegate, NSWindowDelegate, NSPopoverDel
     private var currentColor: NSColor { isBoard ? boardInk : overlayInk }
     var thickness: CGFloat = 4
     var smoothing: CGFloat = 0.65
-    var currentTool: DrawingTool = .pen
+    var currentTool: DrawingTool = .inkBrush
 
     func applicationDidFinishLaunching(_ notification: Notification) {
         NSApp.setActivationPolicy(.regular)
@@ -90,6 +96,8 @@ final class App: NSObject, NSApplicationDelegate, NSWindowDelegate, NSPopoverDel
         }
         boardInk = contrastingInk(boardPaper)
         pressureEnabled = defaults.object(forKey: "pressureEnabled") == nil || defaults.bool(forKey: "pressureEnabled")
+        brushSensitivity = defaults.object(forKey:"brushSensitivity") == nil ? 0.5 : CGFloat(max(0,min(1,defaults.double(forKey:"brushSensitivity"))))
+        brushTrail = defaults.object(forKey:"brushTrail") == nil ? 0.45 : CGFloat(max(0,min(1,defaults.double(forKey:"brushTrail"))))
         micGain.doubleValue = max(0,min(18,defaults.double(forKey: "micGainDB")))
         micGain.target = self; micGain.action = #selector(micGainChanged(_:))
         micGain.isContinuous = true
@@ -311,6 +319,7 @@ final class App: NSObject, NSApplicationDelegate, NSWindowDelegate, NSPopoverDel
         finishResize()
         rememberBoardSize()
         closeSettings()
+        brushOptionsPanel?.orderOut(nil); brushOptionsPanel = nil
         selector?.orderOut(nil); selector = nil
         regionBorder?.orderOut(nil); regionBorder = nil; regionBorderView = nil
         canvas?.orderOut(nil); canvas = nil
@@ -319,6 +328,7 @@ final class App: NSObject, NSApplicationDelegate, NSWindowDelegate, NSPopoverDel
         ink = nil; region = nil
         boardSizeLabel = nil; resizeButton = nil; brushLabel = nil; smoothLabel = nil
         hueStrip = nil; colorField = nil; colorPreview = nil; opacitySlider = nil; opacityLabel = nil
+        annotationMenu = nil; annotationInput = nil
     }
     private func hideCanvas() {
         finishResize()
@@ -431,7 +441,8 @@ final class App: NSObject, NSApplicationDelegate, NSWindowDelegate, NSPopoverDel
             view.onGeometryEnd = { [weak self] in self?.rememberBoardSize() }
         }
         view.pressureEnabled = pressureEnabled
-        view.tool = board ? .pen : .cursor; currentTool = view.tool
+        view.pressureSensitivity = brushSensitivity; view.brushTrail = brushTrail; view.annotationText = annotationText
+        view.tool = board ? .inkBrush : .cursor; currentTool = view.tool
         p.contentView = view
         ink = view; canvas = p
         p.ignoresMouseEvents = !board
@@ -520,7 +531,7 @@ final class App: NSObject, NSApplicationDelegate, NSWindowDelegate, NSPopoverDel
     private func finishResize() {
         resizeMode = false
         ink?.editingGeometry = false
-        resizeButton?.title = "Изменить размер"
+        resizeButton?.title = "Размер"
         resizeButton?.state = .off
         rememberBoardSize()
     }
@@ -563,138 +574,195 @@ final class App: NSObject, NSApplicationDelegate, NSWindowDelegate, NSPopoverDel
     }
 
     func createToolbar(screen: NSScreen) {
-        let w = min(780, screen.visibleFrame.width-20)
-        let h: CGFloat = isBoard ? 282 : 230
-        let p = KeyPanel(contentRect: CGRect(x: screen.visibleFrame.midX-w/2,y:screen.visibleFrame.maxY-h-28,width:w,height:h),
-                        styleMask: [.titled,.closable,.utilityWindow,.nonactivatingPanel], backing: .buffered, defer: false)
-        p.title = "Vihvater"
-        p.level = .statusBar; p.hidesOnDeactivate = false; p.delegate = self
+        // Two horizontal rows on ordinary displays; wrap groups on narrow screens.
+        let available = screen.visibleFrame.width-16
+        let compact = available < 1180
+        let w = min(1320,available)
+        let h: CGFloat = compact ? 139 : 96
+        let p = KeyPanel(contentRect: CGRect(x:screen.visibleFrame.midX-w/2,y:screen.visibleFrame.maxY-h-24,width:w,height:h),
+                         styleMask:[.titled,.closable,.utilityWindow,.nonactivatingPanel],backing:.buffered,defer:false)
+        p.title = "Vihvater"; p.level = .statusBar; p.hidesOnDeactivate = false; p.delegate = self
         p.isReleasedWhenClosed = false; p.collectionBehavior = [.canJoinAllSpaces,.fullScreenAuxiliary]
-        func button(_ title: String, _ symbol: String, _ action: Selector, minWidth: CGFloat = 38) -> NSButton {
+        func button(_ title:String,_ symbol:String,_ action:Selector,_ tip:String? = nil) -> NSButton {
             let b = NSButton(title:title,target:self,action:action)
-            b.bezelStyle = .rounded; b.controlSize = .large
-            b.font = .systemFont(ofSize: 13,weight:.medium)
-            b.toolTip = title
-            if let image = NSImage(systemSymbolName:symbol,accessibilityDescription:title) {
+            b.bezelStyle = .rounded; b.controlSize = .large; b.font = .systemFont(ofSize:12,weight:.medium)
+            b.toolTip = tip ?? title
+            if let image = NSImage(systemSymbolName:symbol,accessibilityDescription:tip ?? title) {
                 b.image = image; b.imagePosition = title.isEmpty ? .imageOnly : .imageLeading
-            }
-            b.heightAnchor.constraint(greaterThanOrEqualToConstant: 30).isActive = true
-            b.widthAnchor.constraint(greaterThanOrEqualToConstant:minWidth).isActive = true
+            } else if title.isEmpty { b.title = String((tip ?? "?").prefix(1)) }
+            b.heightAnchor.constraint(greaterThanOrEqualToConstant:32).isActive = true
+            b.widthAnchor.constraint(greaterThanOrEqualToConstant:34).isActive = true
             return b
         }
-        func label(_ value: String) -> NSTextField {
-            let l = NSTextField(labelWithString:value)
-            l.font = .systemFont(ofSize:12,weight:.medium); l.textColor = .secondaryLabelColor
-            return l
+        func label(_ value:String) -> NSTextField {
+            let l = NSTextField(labelWithString:value); l.font = .systemFont(ofSize:11,weight:.medium)
+            l.textColor = .secondaryLabelColor; return l
         }
-        func row(_ views: [NSView]) -> NSStackView {
+        func row(_ views:[NSView]) -> NSStackView {
             let stack = NSStackView(views:views); stack.orientation = .horizontal
-            stack.alignment = .centerY; stack.spacing = 9; return stack
+            stack.alignment = .centerY; stack.spacing = 6; return stack
         }
-        func space() -> NSView {
-            let v = NSView()
-            v.setContentHuggingPriority(.defaultLow, for:.horizontal)
-            v.setContentCompressionResistancePriority(.defaultLow,for:.horizontal)
-            return v
+        func space() -> NSView { let v = NSView(); v.setContentHuggingPriority(.defaultLow,for:.horizontal); return v }
+        func slider(_ value:Double,_ min:Double,_ max:Double,_ action:Selector,_ tip:String,_ w:CGFloat = 70) -> NSSlider {
+            let s = NSSlider(value:value,minValue:min,maxValue:max,target:self,action:action)
+            s.controlSize = .large; s.isContinuous = true; s.toolTip = tip
+            s.widthAnchor.constraint(equalToConstant:w).isActive = true; return s
         }
-        let tools = NSSegmentedControl(labels:["Перо","Маркер","Ластик","Курсор"],trackingMode:.selectOne,target:self,action:#selector(toolChanged(_:)))
+        let labels = ["Перо","Чернила","Маркер","Ластик","Курсор"]
+        let tools = NSSegmentedControl(labels:labels,trackingMode:.selectOne,target:self,action:#selector(toolChanged(_:)))
         tools.controlSize = .large; tools.segmentStyle = .rounded
-        tools.font = .systemFont(ofSize:13,weight:.medium)
-        for i in 0..<4 { tools.setWidth(67,forSegment:i) }
-        tools.selectedSegment = currentTool.rawValue; toolControl = tools
-        let strip = HueStrip(frame:.zero); strip.widthAnchor.constraint(equalToConstant:132).isActive = true
-        strip.heightAnchor.constraint(equalToConstant:30).isActive = true
-        strip.toolTip = "Цвет чернил"
-        hueStrip = strip
-        strip.onColor = { [weak self] color in self?.selectHue(color) }
-        let black = button("","circle.fill",#selector(blackInk))
-        black.contentTintColor = .black; black.toolTip = "Чёрные чернила"
-        let white = button("","circle.fill",#selector(whiteInk))
-        white.contentTintColor = .white; white.toolTip = "Белые чернила"
-        let undoButton = button("","arrow.uturn.backward",#selector(undo)); undoButton.toolTip = "Отменить (⌘Z)"
-        let redoButton = button("","arrow.uturn.forward",#selector(redo)); redoButton.toolTip = "Повторить"
-        let first = row([tools,strip,black,white,space(),undoButton,redoButton])
-        let width = NSSlider(value:Double(thickness),minValue:1,maxValue:24,target:self,action:#selector(widthChanged(_:)))
-        width.controlSize = .large; width.widthAnchor.constraint(equalToConstant:100).isActive = true
-        width.toolTip = "Максимальная толщина пера"
-        let widthValue = label(String(format:"%.0f пт",Double(thickness)))
-        widthValue.widthAnchor.constraint(equalToConstant:44).isActive = true; brushLabel = widthValue
-        let smooth = NSSlider(value:Double(smoothing)*100,minValue:0,maxValue:100,target:self,action:#selector(smoothChanged(_:)))
-        smooth.controlSize = .large; smooth.widthAnchor.constraint(equalToConstant:100).isActive = true
-        smooth.toolTip = "Сглаживание линии"
-        let smoothValue = label(String(format:"%.0f%%",Double(smoothing)*100))
-        smoothValue.widthAnchor.constraint(equalToConstant:42).isActive = true; smoothLabel = smoothValue
-        let pressure = NSButton(checkboxWithTitle:"Нажим пера",target:self,action:#selector(pressureChanged(_:)))
-        pressure.controlSize = .large; pressure.state = pressureEnabled ? .on : .off
-        pressure.toolTip = "Толщина зависит от давления пера"; pressureToggle = pressure
-        let second = row([label("Толщина"),width,widthValue,label("Плавность"),smooth,smoothValue,space(),pressure])
+        for (i,symbol) in ["pencil","paintbrush.pointed.fill","highlighter","eraser","cursorarrow"].enumerated() {
+            if let image = NSImage(systemSymbolName:symbol,accessibilityDescription:labels[i]) {
+                tools.setImage(image,forSegment:i); tools.setLabel("",forSegment:i)
+            }
+            tools.setToolTip(labels[i],forSegment:i); tools.setWidth(38,forSegment:i)
+        }
+        tools.selectedSegment = currentTool.isAnnotation ? -1 : currentTool.rawValue; toolControl = tools
+        let annotations = NSPopUpButton(); annotations.controlSize = .large
+        annotations.addItem(withTitle:"Фигуры")
+        for (name,tool) in [("Линия",DrawingTool.line),("Стрелка",.arrow),("Прямоугольник",.rectangle),
+                            ("Эллипс",.ellipse),("Текст",.text),("Нумерация",.badge),("Мозаика (маска)",.mosaic)] {
+            annotations.addItem(withTitle:name); annotations.lastItem?.tag = tool.rawValue
+        }
+        annotations.target = self; annotations.action = #selector(annotationChanged(_:)); annotationMenu = annotations
+        if currentTool.isAnnotation { annotations.selectItem(withTag:currentTool.rawValue) }
+        let textInput = NSTextField(string:annotationText)
+        textInput.placeholderString = "Текст надписи"; textInput.target = self; textInput.action = #selector(annotationTextChanged(_:))
+        textInput.cell?.sendsActionOnEndEditing = true
+        textInput.widthAnchor.constraint(equalToConstant:110).isActive = true
+        annotationInput = textInput
+        textInput.isHidden = currentTool != .text
+        let strip = HueStrip(frame:.zero); hueStrip = strip
+        strip.widthAnchor.constraint(equalToConstant:100).isActive = true
+        strip.heightAnchor.constraint(equalToConstant:32).isActive = true
+        strip.toolTip = "Оттенок"; strip.onColor = { [weak self] c in self?.selectHue(c) }
         let field = InkColorField(frame:.zero); colorField = field
-        field.widthAnchor.constraint(equalToConstant:120).isActive = true
-        field.heightAnchor.constraint(equalToConstant:52).isActive = true
-        field.toolTip = "Насыщенность слева направо, яркость сверху вниз"
-        field.onChange = { [weak self] saturation,brightness in
+        field.widthAnchor.constraint(equalToConstant:85).isActive = true
+        field.heightAnchor.constraint(equalToConstant:35).isActive = true
+        field.toolTip = "Насыщенность / яркость"
+        field.onChange = { [weak self] sat,val in
             guard let self = self else { return }
-            self.setInkColor(NSColor(hue:self.selectedHue,saturation:saturation,brightness:brightness,alpha:self.currentColor.alphaComponent))
+            self.setInkColor(NSColor(hue:self.selectedHue,saturation:sat,brightness:val,alpha:self.currentColor.alphaComponent))
         }
         let preview = InkColorPreview(frame:.zero); colorPreview = preview
-        preview.widthAnchor.constraint(equalToConstant:32).isActive = true
-        preview.heightAnchor.constraint(equalToConstant:32).isActive = true
-        preview.toolTip = "Текущий цвет чернил"
-        let opacity = NSSlider(value:100,minValue:5,maxValue:100,target:self,action:#selector(opacityChanged(_:)))
-        opacity.controlSize = .large; opacitySlider = opacity
-        opacity.widthAnchor.constraint(equalToConstant:100).isActive = true
-        let opacityValue = label("100%"); opacityLabel = opacityValue
-        opacityValue.widthAnchor.constraint(equalToConstant:42).isActive = true
-        let red = button("","circle.fill",#selector(redInk)); red.contentTintColor = .systemRed; red.toolTip = "Красный"
-        let yellow = button("","circle.fill",#selector(yellowInk)); yellow.contentTintColor = .systemYellow; yellow.toolTip = "Жёлтый"
-        let blue = button("","circle.fill",#selector(blueInk)); blue.contentTintColor = .systemBlue; blue.toolTip = "Синий"
-        let colorRow = row([label("Цвет"),field,preview,space(),red,yellow,blue,space(),label("Прозрачность"),opacity,opacityValue])
-        let open = button(isBoard ? "Открыть холст" : (mode.indexOfSelectedItem == 1 ? "Выбрать область" : "Показать слой"),
-                          isBoard ? "rectangle" : "viewfinder",#selector(prepareCanvas))
-        openButton = open
-        let configButton = button("Настройки","gearshape",#selector(showSettings)); settingsButton = configButton
-        let record = button(recording ? "Стоп" : "Запись",recording ? "stop.circle.fill" : "record.circle",#selector(toggleRecord),minWidth:116)
+        preview.widthAnchor.constraint(equalToConstant:28).isActive = true; preview.heightAnchor.constraint(equalToConstant:30).isActive = true
+        let black = button("","circle.fill",#selector(blackInk),"Чёрный"); black.contentTintColor = .black
+        let white = button("","circle.fill",#selector(whiteInk),"Белый"); white.contentTintColor = .white
+        let opacity = slider(100,5,100,#selector(opacityChanged(_:)),"Непрозрачность",65); opacitySlider = opacity
+        let opacityValue = label("100%"); opacityValue.widthAnchor.constraint(equalToConstant:32).isActive = true; opacityLabel = opacityValue
+        let undoButton = button("","arrow.uturn.backward",#selector(undo),"Отмена (⌘Z)")
+        let redoButton = button("","arrow.uturn.forward",#selector(redo),"Повтор")
+        let clearButton = button("","trash",#selector(clear),"Очистить")
+        let config = button("","gearshape",#selector(showSettings),"Настройки записи"); settingsButton = config
+        let record = button(recording ? "Стоп" : "Запись",recording ? "stop.circle.fill" : "record.circle",#selector(toggleRecord))
         record.contentTintColor = .systemRed; recordButton = record
-        var last: [NSView] = [open,button("Очистить","trash",#selector(clear)),space(),configButton,record]
-        if !isBoard { last.insert(button("Скрыть","eye.slash",#selector(hideOverlay)),at:2) }
-        let stack = NSStackView(views:[first,colorRow,second])
-        stack.orientation = .vertical; stack.alignment = .leading; stack.spacing = 9
+        let presets = NSPopUpButton(); presets.controlSize = .large
+        presets.addItems(withTitles:["Цвета","Красный","Жёлтый","Синий","Тёмный фон","Светлый фон"])
+        presets.target = self; presets.action = #selector(presetChanged(_:))
+        let primary = row([tools,annotations,textInput,strip,field,preview,black,white,presets])
+        let actions = row([undoButton,redoButton,clearButton,config,record])
+        let width = slider(Double(thickness),1,24,#selector(widthChanged(_:)),"Толщина",72)
+        let widthValue = label(String(format:"%.0f пт",Double(thickness))); widthValue.widthAnchor.constraint(equalToConstant:37).isActive = true; brushLabel = widthValue
+        let smooth = slider(Double(smoothing)*100,0,100,#selector(smoothChanged(_:)),"Сглаживание",72)
+        let smoothValue = label(String(format:"%.0f%%",Double(smoothing)*100)); smoothValue.widthAnchor.constraint(equalToConstant:32).isActive = true; smoothLabel = smoothValue
+        let pressure = NSButton(checkboxWithTitle:"Нажим",target:self,action:#selector(pressureChanged(_:)))
+        pressure.controlSize = .large; pressure.state = pressureEnabled ? .on : .off; pressureToggle = pressure
+        let brush = button("Кисть","slider.horizontal.3",#selector(showBrushOptions),"Чувствительность и шлейф")
+        let adjustments = row([label("Толщина"),width,widthValue,label("Плавность"),smooth,smoothValue,
+                               label("Альфа"),opacity,opacityValue,pressure,brush])
+        let open = button("",isBoard ? "rectangle" : "viewfinder",#selector(prepareCanvas),isBoard ? "Открыть холст" : "Выбрать область / слой")
+        openButton = open
+        var boardControls:[NSView] = [open]
         if isBoard {
             let well = NSColorWell(frame:.zero); well.color = boardPaper; well.target = self
-            well.action = #selector(paperChanged(_:)); well.toolTip = "Любой цвет фона"
-            well.widthAnchor.constraint(equalToConstant:40).isActive = true
-            well.heightAnchor.constraint(equalToConstant:29).isActive = true
-            paperWell = well
-            let sizes = NSPopUpButton()
-            sizes.controlSize = .large
+            well.action = #selector(paperChanged(_:)); well.toolTip = "Цвет фона"
+            well.widthAnchor.constraint(equalToConstant:34).isActive = true; well.heightAnchor.constraint(equalToConstant:30).isActive = true; paperWell = well
+            let sizes = NSPopUpButton(); sizes.controlSize = .large
             sizes.addItems(withTitles:["Формат","16:9","4:3","1:1","Весь монитор","Свободный размер"])
             sizes.target = self; sizes.action = #selector(sizeChanged(_:)); sizeMenu = sizes
-            let resize = button("Изменить размер","arrow.up.left.and.arrow.down.right",#selector(toggleBoardResize),minWidth:150)
+            let resize = button("Размер","arrow.up.left.and.arrow.down.right",#selector(toggleBoardResize),"Свободный размер: Option + край / угол")
             resize.setButtonType(.pushOnPushOff); resizeButton = resize
-            let sizeLabel = label("Холст закрыт"); boardSizeLabel = sizeLabel
-            let third = row([label("Фон"),well,button("Тёмный","moon",#selector(darkBackground)),
-                button("Светлый","sun.max",#selector(lightBackground)),space(),sizes,resize])
-            stack.addArrangedSubview(third)
-            stack.addArrangedSubview(row([sizeLabel,label("• ⌥ перетаскивание — переместить"),space(),button("Закрыть","xmark",#selector(closeBoard))]))
-        }
-        stack.addArrangedSubview(row(last))
+            let sizeLabel = label("—"); boardSizeLabel = sizeLabel
+            boardControls += [well,sizes,resize,sizeLabel,button("","xmark",#selector(closeBoard),"Закрыть холст")]
+        } else { boardControls.append(button("","eye.slash",#selector(hideOverlay),"Скрыть рисование")) }
+        let canvasControls = row(boardControls)
+        let lines = compact ? [row([primary,space()]),row([adjustments,space()]),row([canvasControls,space(),actions])] :
+                              [row([primary,space(),actions]),row([adjustments,space(),canvasControls])]
+        let stack = NSStackView(views:lines); stack.orientation = .vertical; stack.alignment = .leading; stack.spacing = 5
         stack.translatesAutoresizingMaskIntoConstraints = false
         let content = NSView(); content.addSubview(stack)
-        NSLayoutConstraint.activate([stack.leadingAnchor.constraint(equalTo:content.leadingAnchor,constant:14),
-            stack.trailingAnchor.constraint(equalTo:content.trailingAnchor,constant:-14),
+        NSLayoutConstraint.activate([stack.leadingAnchor.constraint(equalTo:content.leadingAnchor,constant:9),
+            stack.trailingAnchor.constraint(equalTo:content.trailingAnchor,constant:-9),
             stack.centerYAnchor.constraint(equalTo:content.centerYAnchor)])
-        for row in stack.arrangedSubviews { row.widthAnchor.constraint(equalTo:stack.widthAnchor).isActive = true }
-        p.contentView = content; toolbar = p
-        updateBoardSizeLabel()
-        syncColorControls()
+        for line in lines { line.widthAnchor.constraint(equalTo:stack.widthAnchor).isActive = true }
+        let minimum = max(0,stack.fittingSize.width+18)
+        if minimum > w {
+            let scroll = NSScrollView(frame:CGRect(x:0,y:0,width:w,height:h))
+            scroll.hasHorizontalScroller = true; scroll.autohidesScrollers = true; scroll.drawsBackground = false
+            content.frame = CGRect(x:0,y:0,width:minimum,height:h-12)
+            scroll.documentView = content; p.contentView = scroll
+        } else { p.contentView = content }
+        toolbar = p
+        updateBoardSizeLabel(); syncColorControls()
         p.orderFrontRegardless()
+    }
+    @objc func presetChanged(_ sender:NSPopUpButton) {
+        switch sender.indexOfSelectedItem {
+        case 1: redInk()
+        case 2: yellowInk()
+        case 3: blueInk()
+        case 4: darkBackground()
+        case 5: lightBackground()
+        default: break
+        }
+        sender.selectItem(at:0)
+    }
+    @objc func annotationChanged(_ sender:NSPopUpButton) {
+        guard let tag = sender.selectedItem?.tag,let tool = DrawingTool(rawValue:tag),tool.isAnnotation else { return }
+        chooseTool(tool)
+        if tool == .text { annotationInput?.isHidden = false; toolbar?.makeKeyAndOrderFront(nil); toolbar?.makeFirstResponder(annotationInput) }
+    }
+    @objc func annotationTextChanged(_ sender:NSTextField) {
+        annotationText = sender.stringValue; ink?.annotationText = annotationText
+    }
+    @objc func showBrushOptions() {
+        // The extra panel is never opened while recording, to avoid showing
+        // controls in a screen recording. Normal brush/color controls remain live.
+        guard !recording,!busy else { return }
+        if let panel = brushOptionsPanel,panel.isVisible { panel.orderOut(nil); return }
+        let p = KeyPanel(contentRect:CGRect(x:0,y:0,width:350,height:126),styleMask:[.titled,.closable,.utilityWindow],backing:.buffered,defer:false)
+        p.title = "Чернильная кисть"; p.level = .statusBar; p.isReleasedWhenClosed = false; p.hidesOnDeactivate = false
+        let sensitivity = NSSlider(value:Double(brushSensitivity)*100,minValue:0,maxValue:100,target:self,action:#selector(sensitivityChanged(_:)))
+        let trail = NSSlider(value:Double(brushTrail)*100,minValue:0,maxValue:100,target:self,action:#selector(trailChanged(_:)))
+        for control in [sensitivity,trail] { control.widthAnchor.constraint(equalToConstant:180).isActive = true; control.isContinuous = true }
+        let l1 = NSTextField(labelWithString:"Чувствительность"),l2 = NSTextField(labelWithString:"Шлейф / мягкость")
+        for l in [l1,l2] { l.widthAnchor.constraint(equalToConstant:124).isActive = true }
+        let rows = NSStackView(views:[NSStackView(views:[l1,sensitivity]),NSStackView(views:[l2,trail]),NSTextField(labelWithString:"0% — без шлейфа; 100% — мягкие чернила")])
+        rows.orientation = .vertical; rows.alignment = .leading; rows.spacing = 9; rows.translatesAutoresizingMaskIntoConstraints = false
+        let content = NSView(); content.addSubview(rows); p.contentView = content
+        NSLayoutConstraint.activate([rows.leadingAnchor.constraint(equalTo:content.leadingAnchor,constant:14),rows.centerYAnchor.constraint(equalTo:content.centerYAnchor)])
+        if let f = toolbar?.frame { p.setFrameOrigin(CGPoint(x:f.midX-175,y:f.minY-p.frame.height-6)) } else { p.center() }
+        brushOptionsPanel = p; p.makeKeyAndOrderFront(nil)
+    }
+    @objc func sensitivityChanged(_ sender:NSSlider) {
+        brushSensitivity = CGFloat(sender.doubleValue/100); ink?.pressureSensitivity = brushSensitivity
+        defaults.set(Double(brushSensitivity),forKey:"brushSensitivity")
+    }
+    @objc func trailChanged(_ sender:NSSlider) {
+        brushTrail = CGFloat(sender.doubleValue/100); ink?.brushTrail = brushTrail
+        defaults.set(Double(brushTrail),forKey:"brushTrail")
     }
     @objc func hideOverlay() {
         guard !isBoard else { return }
         closeSettings(); chooseTool(.cursor); canvas?.orderOut(nil); toolbar?.orderOut(nil)
     }
     private func chooseTool(_ tool: DrawingTool) {
-        currentTool = tool; ink?.tool = tool; toolControl?.selectedSegment = tool.rawValue
+        if resizeMode { finishResize() }
+        if let field = annotationInput { annotationTextChanged(field) }
+        currentTool = tool; ink?.tool = tool
+        toolControl?.selectedSegment = tool.isAnnotation ? -1 : tool.rawValue
+        if tool.isAnnotation { annotationMenu?.selectItem(withTag:tool.rawValue) } else { annotationMenu?.selectItem(at:0) }
+        annotationInput?.isHidden = tool != .text
         canvas?.ignoresMouseEvents = !isBoard && tool == .cursor
         if !isBoard && tool != .cursor { canvas?.orderFrontRegardless() }
     }
@@ -718,6 +786,7 @@ final class App: NSObject, NSApplicationDelegate, NSWindowDelegate, NSPopoverDel
         guard !busy else { return }
         if recording { Task { await stopRecording() }; return }
         closeSettings()
+        brushOptionsPanel?.orderOut(nil)
         finishResize()
         guard let screen = selectedScreen else { return }
         if canvas == nil && mode.indexOfSelectedItem == 1 {
