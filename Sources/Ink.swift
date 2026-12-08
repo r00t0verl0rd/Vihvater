@@ -13,7 +13,7 @@ final class InkView: NSView {
     var thickness: CGFloat = 4
     var smoothing: CGFloat = 0.65
     var tool: DrawingTool = .pen
-    var paper: NSColor? = .white
+    var paper: NSColor? = NSColor(srgbRed: 0.11, green: 0.11, blue: 0.12, alpha: 1) { didSet { needsDisplay = true } }
     private var strokes: [Stroke] = []
     private var undone: [Stroke] = []
     private var active: Stroke?
