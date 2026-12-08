@@ -53,6 +53,12 @@ final class App: NSObject, NSApplicationDelegate, NSWindowDelegate, NSPopoverDel
     private var resizeButton: NSButton?
     private var resizeMode = false
     private var brushLabel: NSTextField?
+    private var hueStrip: HueStrip?
+    private var colorField: InkColorField?
+    private var colorPreview: InkColorPreview?
+    private var opacitySlider: NSSlider?
+    private var opacityLabel: NSTextField?
+    private var selectedHue: CGFloat = 0.6
     private var smoothLabel: NSTextField?
     private var recordButton: NSButton?
     private var isBoard: Bool { mode.indexOfSelectedItem == 0 }
@@ -312,6 +318,7 @@ final class App: NSObject, NSApplicationDelegate, NSWindowDelegate, NSPopoverDel
         toolControl = nil; paperWell = nil; sizeMenu = nil; recordButton = nil; pressureToggle = nil; settingsButton = nil; openButton = nil
         ink = nil; region = nil
         boardSizeLabel = nil; resizeButton = nil; brushLabel = nil; smoothLabel = nil
+        hueStrip = nil; colorField = nil; colorPreview = nil; opacitySlider = nil; opacityLabel = nil
     }
     private func hideCanvas() {
         finishResize()
@@ -457,10 +464,43 @@ final class App: NSObject, NSApplicationDelegate, NSWindowDelegate, NSPopoverDel
         let luminance = 0.2126*rgb.redComponent + 0.7152*rgb.greenComponent + 0.0722*rgb.blueComponent
         return luminance > 0.55 ? .black : .white
     }
+    private func colorComponents(_ color: NSColor) -> (h: CGFloat,s: CGFloat,b: CGFloat,a: CGFloat) {
+        guard let rgb = color.usingColorSpace(.deviceRGB) else { return (selectedHue,0,1,1) }
+        var h: CGFloat = 0, s: CGFloat = 0, b: CGFloat = 0, a: CGFloat = 1
+        rgb.getHue(&h,saturation:&s,brightness:&b,alpha:&a)
+        return (h,s,b,a)
+    }
     private func setInkColor(_ color: NSColor) {
         if isBoard { boardInk = color } else { overlayInk = color }
         ink?.ink = color
+        syncColorControls()
     }
+    private func syncColorControls() {
+        let c = colorComponents(currentColor)
+        if c.s > 0.001 && c.b > 0.001 { selectedHue = c.h }
+        hueStrip?.hue = selectedHue
+        colorField?.hue = selectedHue
+        colorField?.saturation = c.s
+        colorField?.brightness = c.b
+        colorPreview?.color = currentColor
+        opacitySlider?.doubleValue = Double(c.a)*100
+        opacityLabel?.stringValue = String(format:"%.0f%%",Double(c.a)*100)
+    }
+    private func selectHue(_ color: NSColor) {
+        let newHue = colorComponents(color).h
+        let c = colorComponents(currentColor)
+        selectedHue = newHue
+        // A hue click after black/white selects a visible saturated color.
+        let sat = c.s < 0.01 || c.b < 0.01 ? 1 : c.s
+        let bright = c.b < 0.01 ? 1 : c.b
+        setInkColor(NSColor(hue:newHue,saturation:sat,brightness:bright,alpha:c.a))
+    }
+    @objc func opacityChanged(_ sender: NSSlider) {
+        setInkColor(currentColor.withAlphaComponent(CGFloat(sender.doubleValue/100)))
+    }
+    @objc func redInk() { setInkColor(NSColor.systemRed.withAlphaComponent(currentColor.alphaComponent)) }
+    @objc func yellowInk() { setInkColor(NSColor.systemYellow.withAlphaComponent(currentColor.alphaComponent)) }
+    @objc func blueInk() { setInkColor(NSColor.systemBlue.withAlphaComponent(currentColor.alphaComponent)) }
     private func setPaper(_ color: NSColor) {
         guard isBoard, let rgb = color.usingColorSpace(.sRGB) else { return }
         let opaque = rgb.withAlphaComponent(1)
@@ -524,7 +564,7 @@ final class App: NSObject, NSApplicationDelegate, NSWindowDelegate, NSPopoverDel
 
     func createToolbar(screen: NSScreen) {
         let w = min(780, screen.visibleFrame.width-20)
-        let h: CGFloat = isBoard ? 216 : 164
+        let h: CGFloat = isBoard ? 282 : 230
         let p = KeyPanel(contentRect: CGRect(x: screen.visibleFrame.midX-w/2,y:screen.visibleFrame.maxY-h-28,width:w,height:h),
                         styleMask: [.titled,.closable,.utilityWindow,.nonactivatingPanel], backing: .buffered, defer: false)
         p.title = "Vihvater"
@@ -565,7 +605,8 @@ final class App: NSObject, NSApplicationDelegate, NSWindowDelegate, NSPopoverDel
         let strip = HueStrip(frame:.zero); strip.widthAnchor.constraint(equalToConstant:132).isActive = true
         strip.heightAnchor.constraint(equalToConstant:30).isActive = true
         strip.toolTip = "Цвет чернил"
-        strip.onColor = { [weak self] color in self?.setInkColor(color) }
+        hueStrip = strip
+        strip.onColor = { [weak self] color in self?.selectHue(color) }
         let black = button("","circle.fill",#selector(blackInk))
         black.contentTintColor = .black; black.toolTip = "Чёрные чернила"
         let white = button("","circle.fill",#selector(whiteInk))
@@ -587,6 +628,27 @@ final class App: NSObject, NSApplicationDelegate, NSWindowDelegate, NSPopoverDel
         pressure.controlSize = .large; pressure.state = pressureEnabled ? .on : .off
         pressure.toolTip = "Толщина зависит от давления пера"; pressureToggle = pressure
         let second = row([label("Толщина"),width,widthValue,label("Плавность"),smooth,smoothValue,space(),pressure])
+        let field = InkColorField(frame:.zero); colorField = field
+        field.widthAnchor.constraint(equalToConstant:120).isActive = true
+        field.heightAnchor.constraint(equalToConstant:52).isActive = true
+        field.toolTip = "Насыщенность слева направо, яркость сверху вниз"
+        field.onChange = { [weak self] saturation,brightness in
+            guard let self = self else { return }
+            self.setInkColor(NSColor(hue:self.selectedHue,saturation:saturation,brightness:brightness,alpha:self.currentColor.alphaComponent))
+        }
+        let preview = InkColorPreview(frame:.zero); colorPreview = preview
+        preview.widthAnchor.constraint(equalToConstant:32).isActive = true
+        preview.heightAnchor.constraint(equalToConstant:32).isActive = true
+        preview.toolTip = "Текущий цвет чернил"
+        let opacity = NSSlider(value:100,minValue:5,maxValue:100,target:self,action:#selector(opacityChanged(_:)))
+        opacity.controlSize = .large; opacitySlider = opacity
+        opacity.widthAnchor.constraint(equalToConstant:100).isActive = true
+        let opacityValue = label("100%"); opacityLabel = opacityValue
+        opacityValue.widthAnchor.constraint(equalToConstant:42).isActive = true
+        let red = button("","circle.fill",#selector(redInk)); red.contentTintColor = .systemRed; red.toolTip = "Красный"
+        let yellow = button("","circle.fill",#selector(yellowInk)); yellow.contentTintColor = .systemYellow; yellow.toolTip = "Жёлтый"
+        let blue = button("","circle.fill",#selector(blueInk)); blue.contentTintColor = .systemBlue; blue.toolTip = "Синий"
+        let colorRow = row([label("Цвет"),field,preview,space(),red,yellow,blue,space(),label("Прозрачность"),opacity,opacityValue])
         let open = button(isBoard ? "Открыть холст" : (mode.indexOfSelectedItem == 1 ? "Выбрать область" : "Показать слой"),
                           isBoard ? "rectangle" : "viewfinder",#selector(prepareCanvas))
         openButton = open
@@ -595,7 +657,7 @@ final class App: NSObject, NSApplicationDelegate, NSWindowDelegate, NSPopoverDel
         record.contentTintColor = .systemRed; recordButton = record
         var last: [NSView] = [open,button("Очистить","trash",#selector(clear)),space(),configButton,record]
         if !isBoard { last.insert(button("Скрыть","eye.slash",#selector(hideOverlay)),at:2) }
-        let stack = NSStackView(views:[first,second])
+        let stack = NSStackView(views:[first,colorRow,second])
         stack.orientation = .vertical; stack.alignment = .leading; stack.spacing = 9
         if isBoard {
             let well = NSColorWell(frame:.zero); well.color = boardPaper; well.target = self
@@ -624,6 +686,7 @@ final class App: NSObject, NSApplicationDelegate, NSWindowDelegate, NSPopoverDel
         for row in stack.arrangedSubviews { row.widthAnchor.constraint(equalTo:stack.widthAnchor).isActive = true }
         p.contentView = content; toolbar = p
         updateBoardSizeLabel()
+        syncColorControls()
         p.orderFrontRegardless()
     }
     @objc func hideOverlay() {
@@ -645,8 +708,8 @@ final class App: NSObject, NSApplicationDelegate, NSWindowDelegate, NSPopoverDel
     }
     @objc func widthChanged(_ sender: NSSlider) { thickness = CGFloat(sender.doubleValue); ink?.thickness = thickness; defaults.set(sender.doubleValue,forKey:"thickness"); brushLabel?.stringValue = String(format:"%.0f пт",sender.doubleValue) }
     @objc func smoothChanged(_ sender: NSSlider) { smoothing = CGFloat(sender.doubleValue/100); ink?.smoothing = smoothing; defaults.set(sender.doubleValue/100,forKey:"smoothing"); smoothLabel?.stringValue = String(format:"%.0f%%",sender.doubleValue) }
-    @objc func blackInk() { setInkColor(.black) }
-    @objc func whiteInk() { setInkColor(.white) }
+    @objc func blackInk() { setInkColor(NSColor.black.withAlphaComponent(currentColor.alphaComponent)) }
+    @objc func whiteInk() { setInkColor(NSColor.white.withAlphaComponent(currentColor.alphaComponent)) }
     @objc func undo() { ink?.undoStroke() }
     @objc func redo() { ink?.redoStroke() }
     @objc func clear() { ink?.clear() }

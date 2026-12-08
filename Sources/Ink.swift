@@ -4,12 +4,33 @@ import CoreGraphics
 enum DrawingTool: Int { case pen, marker, eraser, cursor }
 
 final class InkView: NSView {
-    struct Stroke {
-        var path: NSBezierPath
-        var color: NSColor
-        var width: CGFloat
-        var tool: DrawingTool
-        var outline: CGMutablePath? = nil
+    private struct Sample {
+        var point: CGPoint
+        var radius: CGFloat
+    }
+    private final class Stroke {
+        let color: NSColor
+        let width: CGFloat
+        let tool: DrawingTool
+        let smoothing: CGFloat
+        let pressureAllowed: Bool
+        var usesPressure = false
+        var samples: [Sample] = []
+        var committed = CGMutablePath()
+        var tail = CGMutablePath()
+        var committedCount = 0
+        var committedBounds = CGRect.null
+        var tailBounds = CGRect.null
+        var raw = CGPoint.zero
+        var timestamp: TimeInterval = 0
+        var pressure: CGFloat = 0.5
+        var speed: CGFloat = 0
+        var bounds: CGRect { committedBounds.union(tailBounds) }
+        init(color: NSColor, width: CGFloat, tool: DrawingTool,
+             smoothing: CGFloat, pressureAllowed: Bool) {
+            self.color = color; self.width = width; self.tool = tool
+            self.smoothing = smoothing; self.pressureAllowed = pressureAllowed
+        }
     }
     var ink = NSColor.systemBlue
     var thickness: CGFloat = 4
@@ -87,12 +108,6 @@ final class InkView: NSView {
     private var strokes: [Stroke] = []
     private var undone: [Stroke] = []
     private var active: Stroke?
-    private var previous: CGPoint = .zero
-    private var filtered: CGPoint = .zero
-    private var strokeSmoothing: CGFloat = 0
-    private var lastRadius: CGFloat = 0
-    private var filteredPressure: CGFloat = 1
-
     override var isFlipped: Bool { true }
     override var acceptsFirstResponder: Bool { true }
     override func acceptsFirstMouse(for event: NSEvent?) -> Bool { true }
@@ -102,195 +117,235 @@ final class InkView: NSView {
         ctx.saveGState()
         ctx.clear(dirtyRect)
         (paper ?? NSColor.black.withAlphaComponent(0.01)).setFill(); dirtyRect.fill()
-        // A temporary transparency layer makes eraser strokes remove ink,
-        // never the background or the screen underneath the overlay.
+        // Composite the ink separately so an eraser never erases the paper.
         ctx.beginTransparencyLayer(auxiliaryInfo: nil)
-        for stroke in strokes { render(stroke, ctx) }
-        if let active = active { render(active, ctx) }
+        for stroke in strokes where stroke.bounds.insetBy(dx:-2,dy:-2).intersects(dirtyRect) {
+            render(stroke,ctx)
+        }
+        if let active = active { render(active,ctx) }
         ctx.endTransparencyLayer()
         ctx.restoreGState()
         if editingGeometry { drawGeometryHandles() }
     }
+
     private func render(_ stroke: Stroke, _ ctx: CGContext) {
         ctx.saveGState()
-        if stroke.tool == .eraser { ctx.setBlendMode(.clear); NSColor.black.setStroke() }
-        else { stroke.color.setStroke() }
-        if let outline = stroke.outline {
-            ctx.addPath(outline)
+        if stroke.tool == .eraser {
+            ctx.setBlendMode(.clear); ctx.setFillColor(NSColor.black.cgColor)
+        } else {
             ctx.setFillColor(stroke.color.cgColor)
-            ctx.fillPath(using: .winding)
-            ctx.restoreGState()
-            return
         }
-        stroke.path.lineWidth = stroke.width
-        stroke.path.lineCapStyle = .round
-        stroke.path.lineJoinStyle = .round
-        stroke.path.stroke()
+        // Fill all overlapping ribbons in one nonzero-winding operation.
+        // Opacity is applied once, not once for every input sample.
+        ctx.addPath(stroke.committed); ctx.addPath(stroke.tail)
+        ctx.fillPath(using:.winding)
         ctx.restoreGState()
     }
+
+    private func tabletPressure(_ event: NSEvent) -> CGFloat? {
+        guard event.type == .tabletPoint || event.subtype == .tabletPoint else { return nil }
+        // Native tablets and MiniPen synthetic tablet-point mouse events.
+        let field = event.cgEvent?.getDoubleValueField(.tabletEventPointPressure)
+        let raw = field.map { $0 > 0 ? $0 : Double(event.pressure) } ?? Double(event.pressure)
+        guard raw.isFinite else { return nil }
+        return max(0,min(1,CGFloat(raw)))
+    }
+    private func distance(_ a: CGPoint,_ b: CGPoint) -> CGFloat { hypot(b.x-a.x,b.y-a.y) }
+    private func lerp(_ a: CGPoint,_ b: CGPoint,_ t: CGFloat) -> CGPoint {
+        CGPoint(x:a.x+(b.x-a.x)*t,y:a.y+(b.y-a.y)*t)
+    }
+    private func radius(_ stroke: Stroke) -> CGFloat {
+        guard stroke.usesPressure else { return stroke.width/2 }
+        // An ink-like response: low pressure stays thin; fast movement is
+        // subtly lighter. Maximum pressure at low speed reaches brush size.
+        let p = max(0,min(1,stroke.pressure))
+        let velocity = 0.72 + 0.28/(1+stroke.speed/950)
+        return max(0.16,stroke.width*(0.055+0.945*pow(p,1.12))*velocity/2)
+    }
+    private func disk(_ path: CGMutablePath,_ p: CGPoint,_ r: CGFloat) {
+        path.move(to:CGPoint(x:p.x+r,y:p.y))
+        path.addArc(center:p,radius:r,startAngle:0,endAngle:.pi*2,clockwise:false)
+        path.closeSubpath()
+    }
+    private func ribbon(_ path: CGMutablePath,_ a: CGPoint,_ b: CGPoint,_ r0: CGFloat,_ r1: CGFloat) {
+        let d = distance(a,b)
+        if d > 0.0001 {
+            let nx = -(b.y-a.y)/d, ny = (b.x-a.x)/d
+            path.move(to:CGPoint(x:a.x-nx*r0,y:a.y-ny*r0))
+            path.addLine(to:CGPoint(x:b.x-nx*r1,y:b.y-ny*r1))
+            path.addLine(to:CGPoint(x:b.x+nx*r1,y:b.y+ny*r1))
+            path.addLine(to:CGPoint(x:a.x+nx*r0,y:a.y+ny*r0))
+            path.closeSubpath()
+        }
+        disk(path,b,r1)
+    }
+    private func unit(_ a: CGPoint,_ b: CGPoint) -> CGPoint {
+        let d = distance(a,b)
+        return d > 0.001 ? CGPoint(x:(b.x-a.x)/d,y:(b.y-a.y)/d) : .zero
+    }
+    private func tangent(_ a: CGPoint,_ b: CGPoint,_ c: CGPoint) -> CGPoint {
+        let u = unit(a,b), v = unit(b,c)
+        if distance(a,b) < 0.001 { return v }
+        if distance(b,c) < 0.001 { return u }
+        return CGPoint(x:(u.x+v.x)/2,y:(u.y+v.y)/2)
+    }
+    // Distance-weighted Catmull–Rom-style cubic Hermite interpolation:
+    // neighbouring segments share tangent directions, even at irregular
+    // input intervals. Chord-sized handles avoid overshooting sharp turns.
+    private func segment(_ stroke: Stroke,_ i: Int, into path: CGMutablePath) {
+        let points = stroke.samples
+        let a = points[i], b = points[i+1]
+        disk(path,a.point,a.radius)
+        let d = distance(a.point,b.point)
+        if stroke.smoothing <= 0.001 || d < 0.001 {
+            ribbon(path,a.point,b.point,a.radius,b.radius); return
+        }
+        let p0 = points[max(0,i-1)].point
+        let p3 = points[min(points.count-1,i+2)].point
+        let t0 = tangent(p0,a.point,b.point), t1 = tangent(a.point,b.point,p3)
+        let k = d/3
+        let c1 = CGPoint(x:a.point.x+t0.x*k,y:a.point.y+t0.y*k)
+        let c2 = CGPoint(x:b.point.x-t1.x*k,y:b.point.y-t1.y*k)
+        let length = distance(a.point,c1)+distance(c1,c2)+distance(c2,b.point)
+        // The old engine used samples up to 18 points apart, causing visible
+        // facets. Use fine spatial tessellation, finer still as curvature grows.
+        let curve = max(0,length-d)
+        let steps = max(1,min(512,Int(ceil(max(length/2.5,sqrt(curve)*6,abs(b.radius-a.radius)/0.25)))))
+        var last = a.point, lastR = a.radius
+        for j in 1...steps {
+            let t = CGFloat(j)/CGFloat(steps), u = 1-t
+            let p = CGPoint(x:u*u*u*a.point.x+3*u*u*t*c1.x+3*u*t*t*c2.x+t*t*t*b.point.x,
+                            y:u*u*u*a.point.y+3*u*u*t*c1.y+3*u*t*t*c2.y+t*t*t*b.point.y)
+            let eased = t*t*(3-2*t)
+            let r = a.radius+(b.radius-a.radius)*eased
+            ribbon(path,last,p,lastR,r)
+            last = p; lastR = r
+        }
+    }
+    private func invalidate(_ rect: CGRect) {
+        guard !rect.isNull, !rect.isEmpty else { return }
+        let dirty = rect.insetBy(dx:-3,dy:-3).integral.intersection(bounds)
+        if !dirty.isNull && !dirty.isEmpty { setNeedsDisplay(dirty) }
+    }
+    // Only the two most recent segments remain provisional. Older geometry
+    // never needs to be rebuilt; the tail gives immediate visual feedback.
+    private func rebuildTail(_ stroke: Stroke, finished: Bool = false) {
+        var dirty = stroke.tailBounds
+        let count = stroke.samples.count
+        let stable = finished ? max(0,count-1) : max(0,count-3)
+        if stroke.committedCount < stable {
+            let added = CGMutablePath()
+            for i in stroke.committedCount..<stable { segment(stroke,i,into:added) }
+            let box = added.boundingBoxOfPath
+            stroke.committed.addPath(added)
+            stroke.committedBounds = stroke.committedBounds.union(box)
+            dirty = dirty.union(box)
+            stroke.committedCount = stable
+        }
+        let tail = CGMutablePath()
+        if count == 1, let first = stroke.samples.first {
+            disk(tail,first.point,first.radius)
+        } else if stroke.committedCount < count-1 {
+            for i in stroke.committedCount..<(count-1) { segment(stroke,i,into:tail) }
+        }
+        stroke.tail = tail
+        stroke.tailBounds = tail.isEmpty ? .null : tail.boundingBoxOfPath
+        invalidate(dirty.union(stroke.tailBounds))
+    }
+
     override func mouseDown(with event: NSEvent) {
         if editingGeometry, let window = window, let screen = window.screen {
             geometryStart = (NSEvent.mouseLocation,window.frame,screen.frame,resizeEdges(at:convert(event.locationInWindow,from:nil)))
             return
         }
         if allowWindowDrag && event.modifierFlags.contains(.option) {
-            window?.performDrag(with: event); return
+            window?.performDrag(with:event); return
         }
         guard tool != .cursor else { return }
         window?.makeFirstResponder(self)
-        let p = convert(event.locationInWindow, from: nil)
-        previous = p; filtered = p
-        strokeSmoothing = smoothing
-        let path = NSBezierPath()
-        path.move(to: p)
-        path.line(to: CGPoint(x: p.x + 0.01, y: p.y))
-        let color = tool == .marker ? ink.withAlphaComponent(0.35) : ink
-        let width = thickness * (tool == .marker || tool == .eraser ? 4 : 1)
-        let pressure = tabletPressure(event)
-        var outline: CGMutablePath?
-        if tool == .pen, pressureEnabled, let pressure = pressure {
-            filteredPressure = pressure
-            lastRadius = inkRadius(pressure, width: width)
-            let shape = CGMutablePath()
-            addDisk(shape, center: p, radius: lastRadius)
-            outline = shape
+        let p = convert(event.locationInWindow,from:nil)
+        let color = tool == .marker ? ink.withAlphaComponent(ink.alphaComponent*0.35) : ink
+        let stroke = Stroke(color:color,width:thickness*(tool == .marker || tool == .eraser ? 4 : 1),
+                            tool:tool,smoothing:max(0,min(1,smoothing)),pressureAllowed:tool == .pen && pressureEnabled)
+        if stroke.pressureAllowed, let pressure = tabletPressure(event) {
+            stroke.usesPressure = true; stroke.pressure = pressure
         }
-        active = Stroke(path: path, color: color, width: width, tool: tool, outline: outline)
-        invalidate(points: [p, path.currentPoint], width: width)
+        stroke.raw = p; stroke.timestamp = event.timestamp
+        stroke.samples.append(Sample(point:p,radius:radius(stroke)))
+        active = stroke
+        rebuildTail(stroke)
     }
-
-    private func tabletPressure(_ event: NSEvent) -> CGFloat? {
-        // MiniPen also emits mouse events with the tablet-point subtype.
-        guard event.subtype == .tabletPoint else { return nil }
-        let p = CGFloat(event.pressure)
-        return p.isFinite ? max(0, min(1, p)) : nil
-    }
-    private func inkRadius(_ pressure: CGFloat, width: CGFloat) -> CGFloat {
-        // Preserve a thin visible tip at the lightest contact, and make the
-        // width respond smoothly rather than jump at each hardware sample.
-        width * (0.12 + 0.88 * pow(max(0, min(1, pressure)), 0.75)) / 2
-    }
-    private func addDisk(_ path: CGMutablePath, center: CGPoint, radius: CGFloat) {
-        // Explicit winding matches the connecting quadrilaterals below.
-        path.move(to: CGPoint(x: center.x + radius,y: center.y))
-        path.addArc(center: center, radius: radius, startAngle: 0, endAngle: .pi * 2, clockwise: false)
-        path.closeSubpath()
-    }
-    private func addRibbon(_ path: CGMutablePath, from a: CGPoint, to b: CGPoint,
-                           r0: CGFloat, r1: CGFloat) {
-        let dx = b.x-a.x, dy = b.y-a.y, d = hypot(dx,dy)
-        if d > 0.0001 {
-            let nx = -dy/d, ny = dx/d
-            path.move(to: CGPoint(x:a.x-nx*r0,y:a.y-ny*r0))
-            path.addLine(to: CGPoint(x:b.x-nx*r1,y:b.y-ny*r1))
-            path.addLine(to: CGPoint(x:b.x+nx*r1,y:b.y+ny*r1))
-            path.addLine(to: CGPoint(x:a.x+nx*r0,y:a.y+ny*r0))
-            path.closeSubpath()
+    private func append(_ event: NSEvent,to stroke: Stroke,finishing: Bool) {
+        let raw = convert(event.locationInWindow,from:nil)
+        let previous = stroke.samples[stroke.samples.count-1].point
+        let dt = max(1.0/240,min(0.05,event.timestamp-stroke.timestamp))
+        let instantSpeed = min(6000,distance(stroke.raw,raw)/CGFloat(dt))
+        let speedWeight = CGFloat(1-exp(-dt/0.028))
+        stroke.speed += (instantSpeed-stroke.speed)*speedWeight
+        if stroke.pressureAllowed,!finishing,let p = tabletPressure(event) {
+            if !stroke.usesPressure {
+                stroke.usesPressure = true; stroke.pressure = p
+                // Some drivers report tablet pressure only on the first drag.
+                if stroke.committedCount == 0 {
+                    for i in stroke.samples.indices { stroke.samples[i].radius = radius(stroke) }
+                }
+            } else {
+                let weight = CGFloat(1-exp(-dt/0.018))
+                stroke.pressure += (p-stroke.pressure)*weight
+            }
         }
-        addDisk(path, center:b, radius:r1)
-    }
-    private func appendInk(_ stroke: Stroke, from a: CGPoint, c1: CGPoint, c2: CGPoint,
-                           to b: CGPoint, pressure: CGFloat?) {
-        guard let shape = stroke.outline else { return }
-        if let p = pressure { filteredPressure += 0.65 * (p-filteredPressure) }
-        let target = inkRadius(filteredPressure,width:stroke.width)
-        // Sample the cubic in a bounded number of steps. A straight,
-        // fast movement is connected by continuous geometry, never dots.
-        let chord = hypot(b.x-a.x,b.y-a.y)
-        let polygon = hypot(c1.x-a.x,c1.y-a.y)+hypot(c2.x-c1.x,c2.y-c1.y)+hypot(b.x-c2.x,b.y-c2.y)
-        let steps = max(1,min(32,Int(ceil(max(chord/18,(polygon-chord)/2)))))
-        var last = a, radius = lastRadius
-        for i in 1...steps {
-            let t = CGFloat(i)/CGFloat(steps), u = 1-t
-            let p = CGPoint(x:u*u*u*a.x+3*u*u*t*c1.x+3*u*t*t*c2.x+t*t*t*b.x,
-                            y:u*u*u*a.y+3*u*u*t*c1.y+3*u*t*t*c2.y+t*t*t*b.y)
-            let r = lastRadius+(target-lastRadius)*t
-            addRibbon(shape, from:last,to:p,r0:radius,r1:r)
-            last = p; radius = r
+        let amount = Double(stroke.smoothing)
+        let tau = 0.006+0.028*amount*amount
+        let alpha: CGFloat = amount <= 0.001 || finishing ? 1 : CGFloat(1-exp(-dt/tau))
+        let p = lerp(previous,raw,alpha)
+        let r = radius(stroke)
+        if distance(previous,p) > 0.08 || abs(stroke.samples[stroke.samples.count-1].radius-r) > 0.05 {
+            stroke.samples.append(Sample(point:p,radius:r))
+        } else if finishing {
+            stroke.samples[stroke.samples.count-1].point = raw
         }
-        lastRadius = target
-    }
-
-    // The entire Bézier segment lies inside the bounding box of its endpoints
-    // and control points. Expand every edge by half the stroke width and an
-    // antialias margin; do not derive size from the latest input delta.
-    private func invalidate(points: [CGPoint], width: CGFloat) {
-        guard let first = points.first else { return }
-        var loX = first.x, hiX = first.x, loY = first.y, hiY = first.y
-        for p in points.dropFirst() {
-            loX = min(loX, p.x); hiX = max(hiX, p.x)
-            loY = min(loY, p.y); hiY = max(hiY, p.y)
+        stroke.raw = raw; stroke.timestamp = event.timestamp
+        if finishing,stroke.usesPressure,stroke.samples.count > 1 {
+            // Taper only the uncommitted end, over a short physical distance.
+            // Avoid retroactively changing the body of the stroke.
+            let end = stroke.samples.count-1
+            let taperLength = max(3,min(18,stroke.width*0.85))
+            var remaining: CGFloat = 0
+            let first = min(end,stroke.committedCount+1)
+            for i in stride(from:end,through:first,by:-1) {
+                if i < end { remaining += distance(stroke.samples[i].point,stroke.samples[i+1].point) }
+                let t = min(1,remaining/taperLength)
+                stroke.samples[i].radius *= 0.24+0.76*t*t*(3-2*t)
+            }
         }
-        let pad = width / 2 + 3
-        let dirty = CGRect(x: loX - pad, y: loY - pad,
-                           width: hiX - loX + 2 * pad, height: hiY - loY + 2 * pad)
-            .integral.intersection(bounds)
-        if !dirty.isNull && !dirty.isEmpty { setNeedsDisplay(dirty) }
+        rebuildTail(stroke,finished:finishing)
     }
-
     override func mouseDragged(with event: NSEvent) {
         if geometryStart != nil { if editingGeometry { changeGeometry() }; return }
         guard let stroke = active else { return }
-        let p = convert(event.locationInWindow, from: nil)
-        let s = strokeSmoothing
-        let from = stroke.path.currentPoint
-        if s == 0 {
-            stroke.path.line(to: p)
-            appendInk(stroke, from: from, c1: from, c2: p, to: p, pressure: tabletPressure(event))
-            filtered = p
-            invalidate(points: [from, p], width: stroke.width)
-        } else {
-            let alpha = 1 - 0.72 * s * s
-            filtered = CGPoint(x: filtered.x + alpha * (p.x - filtered.x),
-                               y: filtered.y + alpha * (p.y - filtered.y))
-            let mid = CGPoint(x: (previous.x + filtered.x) / 2, y: (previous.y + filtered.y) / 2)
-            // Use the actual path endpoint, not the most recent raw sample.
-            let c1 = CGPoint(x: from.x + (previous.x - from.x) * 2/3,
-                             y: from.y + (previous.y - from.y) * 2/3)
-            let c2 = CGPoint(x: mid.x + (previous.x - mid.x) * 2/3,
-                             y: mid.y + (previous.y - mid.y) * 2/3)
-            stroke.path.curve(to: mid, controlPoint1: c1, controlPoint2: c2)
-            appendInk(stroke, from: from, c1: c1, c2: c2, to: mid, pressure: tabletPressure(event))
-            invalidate(points: [from, c1, c2, mid], width: stroke.width)
-        }
-        previous = filtered
+        append(event,to:stroke,finishing:false)
     }
     override func mouseUp(with event: NSEvent) {
         if geometryStart != nil { if editingGeometry { changeGeometry() }; geometryStart = nil; onGeometryEnd?(); return }
         guard let stroke = active else { return }
-        // Keep the release coordinate even when the final drag event was
-        // coalesced by AppKit. Join it to the existing path, never a new path.
-        let end = convert(event.locationInWindow, from: nil)
-        let from = stroke.path.currentPoint
-        if strokeSmoothing == 0 {
-            stroke.path.line(to: end)
-            appendInk(stroke, from: from, c1: from, c2: end, to: end, pressure: nil)
-            invalidate(points: [from, end], width: stroke.width)
-        } else {
-            let c1 = CGPoint(x: from.x + (filtered.x - from.x) * 2/3,
-                             y: from.y + (filtered.y - from.y) * 2/3)
-            let c2 = CGPoint(x: end.x + (filtered.x - end.x) * 2/3,
-                             y: end.y + (filtered.y - end.y) * 2/3)
-            stroke.path.curve(to: end, controlPoint1: c1, controlPoint2: c2)
-            appendInk(stroke, from: from, c1: c1, c2: c2, to: end, pressure: nil)
-            invalidate(points: [from, c1, c2, end], width: stroke.width)
+        append(event,to:stroke,finishing:true)
+        // Completed paths are retained for undo, not the input samples.
+        if !stroke.tail.isEmpty {
+            stroke.committed.addPath(stroke.tail)
+            stroke.committedBounds = stroke.committedBounds.union(stroke.tailBounds)
+            stroke.tail = CGMutablePath(); stroke.tailBounds = .null
         }
-        strokes.append(stroke)
-        active = nil
-        undone.removeAll()
-        // A final bounded redraw also repairs any stale join at release.
-        let dirty = stroke.path.controlPointBounds.insetBy(dx: -(stroke.width / 2 + 3),
-                                                            dy: -(stroke.width / 2 + 3)).integral.intersection(bounds)
-        if !dirty.isNull && !dirty.isEmpty { setNeedsDisplay(dirty) }
+        stroke.samples.removeAll(keepingCapacity:false)
+        strokes.append(stroke); active = nil; undone.removeAll()
     }
-    func undoStroke() { if let s = strokes.popLast() { undone.append(s); needsDisplay = true } }
-    func redoStroke() { if let s = undone.popLast() { strokes.append(s); needsDisplay = true } }
+    func undoStroke() { if let s = strokes.popLast() { undone.append(s); invalidate(s.bounds) } }
+    func redoStroke() { if let s = undone.popLast() { strokes.append(s); invalidate(s.bounds) } }
     func clear() { strokes.removeAll(); undone.removeAll(); active = nil; needsDisplay = true }
 }
 
 final class HueStrip: NSView {
     var onColor: ((NSColor) -> Void)?
-    private var hue: CGFloat = 0.6
+    var hue: CGFloat = 0.6 { didSet { needsDisplay = true } }
     override func draw(_ dirtyRect: NSRect) {
         let colors = (0...6).map { NSColor(hue: CGFloat($0)/6, saturation: 1, brightness: 1, alpha: 1) }
         NSGradient(colors: colors)?.draw(in: bounds.insetBy(dx: 1, dy: 3), angle: 0)
@@ -305,6 +360,58 @@ final class HueStrip: NSView {
         hue = max(0, min(1, convert(event.locationInWindow, from: nil).x / max(1, bounds.width)))
         onColor?(NSColor(hue: hue, saturation: 1, brightness: 1, alpha: 1))
         needsDisplay = true
+    }
+}
+
+// Compact two-dimensional saturation/brightness field, kept inside the
+// existing excluded toolbar window (no extra capture-visible popup).
+final class InkColorField: NSView {
+    var hue: CGFloat = 0.6 { didSet { needsDisplay = true } }
+    var saturation: CGFloat = 1 { didSet { needsDisplay = true } }
+    var brightness: CGFloat = 1 { didSet { needsDisplay = true } }
+    var onChange: ((CGFloat,CGFloat)->Void)?
+    override var isFlipped: Bool { true }
+    override func draw(_ dirtyRect: NSRect) {
+        let r = bounds.insetBy(dx:2,dy:2)
+        guard r.width > 0,r.height > 0 else { return }
+        NSGraphicsContext.saveGraphicsState()
+        NSBezierPath(roundedRect:r,xRadius:5,yRadius:5).addClip()
+        let vivid = NSColor(hue:hue,saturation:1,brightness:1,alpha:1)
+        NSGradient(starting:.white,ending:vivid)?.draw(in:r,angle:0)
+        // Explicit gradient endpoints, independent of flipped view coordinates.
+        NSGradient(starting:NSColor.black.withAlphaComponent(0),ending:.black)?
+            .draw(from:CGPoint(x:r.midX,y:r.minY),to:CGPoint(x:r.midX,y:r.maxY),options:[])
+        NSGraphicsContext.restoreGraphicsState()
+        let x = r.minX+saturation*r.width, y = r.minY+(1-brightness)*r.height
+        let ring = NSBezierPath(ovalIn:CGRect(x:x-5,y:y-5,width:10,height:10))
+        NSColor.black.setStroke(); ring.lineWidth = 3; ring.stroke()
+        NSColor.white.setStroke(); ring.lineWidth = 1.5; ring.stroke()
+    }
+    override func mouseDown(with event: NSEvent) { pick(event) }
+    override func mouseDragged(with event: NSEvent) { pick(event) }
+    private func pick(_ event: NSEvent) {
+        let p = convert(event.locationInWindow,from:nil), r = bounds.insetBy(dx:2,dy:2)
+        saturation = max(0,min(1,(p.x-r.minX)/max(1,r.width)))
+        brightness = 1-max(0,min(1,(p.y-r.minY)/max(1,r.height)))
+        onChange?(saturation,brightness)
+    }
+}
+final class InkColorPreview: NSView {
+    var color = NSColor.white { didSet { needsDisplay = true } }
+    override func draw(_ dirtyRect: NSRect) {
+        let r = bounds.insetBy(dx:2,dy:2)
+        let path = NSBezierPath(roundedRect:r,xRadius:5,yRadius:5)
+        NSGraphicsContext.saveGraphicsState(); path.addClip()
+        let tile: CGFloat = 6
+        for y in 0..<max(1,Int(ceil(r.height/tile))) {
+            for x in 0..<max(1,Int(ceil(r.width/tile))) {
+                ((x+y)%2 == 0 ? NSColor.lightGray : NSColor.darkGray).setFill()
+                CGRect(x:r.minX+CGFloat(x)*tile,y:r.minY+CGFloat(y)*tile,width:tile,height:tile).fill()
+            }
+        }
+        color.setFill(); path.fill()
+        NSGraphicsContext.restoreGraphicsState()
+        NSColor.separatorColor.setStroke(); path.lineWidth = 1; path.stroke()
     }
 }
 
