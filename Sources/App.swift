@@ -23,9 +23,6 @@ final class App: NSObject, NSApplicationDelegate, NSWindowDelegate, NSPopoverDel
     private var rawPeak: Double = 0
     let mode = NSPopUpButton(), monitor = NSPopUpButton(), microphone = NSPopUpButton()
     let resolution = NSPopUpButton(), fps = NSPopUpButton(), bitrate = NSPopUpButton()
-    let start = NSButton(title: "Начать запись", target: nil, action: nil)
-    let prepare = NSButton(title: "Открыть полотно / выбрать область", target: nil, action: nil)
-    let status = NSTextField(labelWithString: "Готово")
     let defaults = UserDefaults.standard
     var screens: [NSScreen] = []
     var microphones: [AVCaptureDevice] = []
@@ -180,17 +177,12 @@ final class App: NSObject, NSApplicationDelegate, NSWindowDelegate, NSPopoverDel
         micHint.font = .systemFont(ofSize: 11)
         refreshDevices()
         updateMicMeter()
-        updatePrepareTitle()
-        start.target = self; start.action = #selector(toggleRecord)
-        start.bezelStyle = .rounded
-        start.keyEquivalent = "\r"
-        prepare.target = self; prepare.action = #selector(toggleCanvas)
         let refresh = NSButton(title: "Обновить устройства", target: self, action: #selector(refreshDevices))
         let stack = NSStackView()
         stack.orientation = .vertical; stack.alignment = .leading; stack.spacing = 8
         stack.translatesAutoresizingMaskIntoConstraints = false
-        let heading = NSTextField(labelWithString: "Запись экрана")
-        heading.font = .systemFont(ofSize: 24, weight: .semibold)
+        let heading = NSTextField(labelWithString: "Настройки записи")
+        heading.font = .systemFont(ofSize: 19, weight: .semibold)
         stack.addArrangedSubview(heading)
         for (label,control) in [("Режим",mode),("Монитор",monitor),("Микрофон",microphone),("Разрешение",resolution),("Кадры в секунду",fps),("HEVC / H.265",bitrate)] {
             let title = NSTextField(labelWithString: label)
@@ -209,11 +201,8 @@ final class App: NSObject, NSApplicationDelegate, NSWindowDelegate, NSPopoverDel
                 stack.addArrangedSubview(micHint)
             }
         }
+        if let last = stack.arrangedSubviews.last { stack.setCustomSpacing(12,after:last) }
         stack.addArrangedSubview(refresh)
-        stack.addArrangedSubview(prepare)
-        stack.addArrangedSubview(start)
-        status.lineBreakMode = .byTruncatingTail
-        stack.addArrangedSubview(status)
         let content = NSView()
         content.addSubview(stack)
         NSLayoutConstraint.activate([stack.leadingAnchor.constraint(equalTo: content.leadingAnchor,constant: 24),
@@ -223,7 +212,8 @@ final class App: NSObject, NSApplicationDelegate, NSWindowDelegate, NSPopoverDel
         let controller = NSViewController()
         controller.view = content
         settingsPopover.contentViewController = controller
-        settingsPopover.contentSize = CGSize(width: 455,height: 510)
+        // Size the settings-only popover to its actual controls.
+        settingsPopover.contentSize = CGSize(width:455,height:ceil(stack.fittingSize.height)+40)
         item = NSStatusBar.system.statusItem(withLength: NSStatusItem.variableLength)
         updateStatusIcon()
         let menu = NSMenu()
@@ -377,13 +367,8 @@ final class App: NSObject, NSApplicationDelegate, NSWindowDelegate, NSPopoverDel
         if sender === mode || sender === monitor {
             closeCanvas()
             currentTool = isBoard ? .inkBrush : .cursor
-            updatePrepareTitle()
             if let screen = selectedScreen { createToolbar(screen: screen); showSettings() }
         }
-    }
-    func updatePrepareTitle() {
-        prepare.title = ["Открыть холст", "Выбрать область", "Открыть инструменты"][max(0, mode.indexOfSelectedItem)]
-        prepare.isHidden = isFullScreenMode
     }
     private func closeSettings() { stopMicPreview(); if settingsPopover.isShown { settingsPopover.performClose(nil) } }
     @objc func showSettings() {
@@ -703,9 +688,6 @@ final class App: NSObject, NSApplicationDelegate, NSWindowDelegate, NSPopoverDel
                 openButton?.imagePosition = .imageLeading
                 openButton?.toolTip = tip
             }
-            let prepareTitle = visible ? "Закрыть холст" : "Открыть холст"
-            if prepare.title != prepareTitle { prepare.title = prepareTitle }
-            prepare.isEnabled = !busy && (!recording || visible)
         }
     }
     private func finishResize() {
@@ -1261,7 +1243,6 @@ final class App: NSObject, NSApplicationDelegate, NSWindowDelegate, NSPopoverDel
             panel.setFrameOrigin(CGPoint(x:frame.midX-panel.frame.width/2,y:frame.midY-panel.frame.height/2))
         }
         savePanel = panel
-        status.stringValue = "Выберите файл MP4…"
         recordButton?.title = "Выбор файла…"
         let snapshot = lowerDrawingWindows()
         NSApp.activate(ignoringOtherApps:true)
@@ -1273,7 +1254,6 @@ final class App: NSObject, NSApplicationDelegate, NSWindowDelegate, NSPopoverDel
                 self.savePanel = nil
                 self.restoreDrawingWindows(snapshot)
                 self.recordButton?.title = "Запись"
-                self.status.stringValue = "Готово"
                 guard let url = url else { return }
                 // Never overwrite an existing video.
                 if FileManager.default.fileExists(atPath:url.path) {
@@ -1287,8 +1267,8 @@ final class App: NSObject, NSApplicationDelegate, NSWindowDelegate, NSPopoverDel
     }
     func setBusy(_ value: Bool) {
         busy = value
-        for c in [mode,monitor,microphone,resolution,fps,bitrate,prepare] as [NSControl] { c.isEnabled = !value && !recording }
-        start.isEnabled = !value; stopItem.isEnabled = !value
+        for c in [mode,monitor,microphone,resolution,fps,bitrate] { c.isEnabled = !value && !recording }
+        stopItem.isEnabled = !value
         updateMicControls()
         settingsButton?.isEnabled = !value && !recording
         openButton?.isEnabled = !value && !recording
@@ -1301,7 +1281,7 @@ final class App: NSObject, NSApplicationDelegate, NSWindowDelegate, NSPopoverDel
     }
     func startRecording(url: URL) async {
         guard !busy, !recording, let screen = selectedScreen, let canvas = canvas else { return }
-        setBusy(true); status.stringValue = "Подготовка записи…"
+        setBusy(true)
         recordButton?.title = "Подготовка…"
         stopItem.title = "Подготовка записи…"
         defer {
@@ -1368,13 +1348,13 @@ final class App: NSObject, NSApplicationDelegate, NSWindowDelegate, NSPopoverDel
             try await r.start(filter:filter,configuration:config,bitrate:[800000,2000000,4000000,8000000][bitrate.indexOfSelectedItem],fps:frameRate,microphone:device,gainDB:micGain.doubleValue,url:url)
             recorder = r; recording = true; started = Date()
             regionBorderView?.recording = true
-            start.title = "Остановить запись"; stopItem.title = start.title; recordButton?.title = "Стоп"
-            status.stringValue = "Запись: \(w) × \(h)"
+            stopItem.title = "Остановить запись"; recordButton?.title = "Стоп"
+            updateStatusIcon()
             updateTimer()
             timer = Timer.scheduledTimer(withTimeInterval: 1,repeats: true) { [weak self] _ in
                 Task { @MainActor in self?.updateTimer() }
             }
-        } catch { status.stringValue = "Ошибка"; alert(error) }
+        } catch { alert(error) }
     }
     // Miniature canvas and ink gesture, matching the Dock icon.
     // Template artwork adapts to both light and dark menu bars.
@@ -1427,18 +1407,18 @@ final class App: NSObject, NSApplicationDelegate, NSWindowDelegate, NSPopoverDel
     func updateTimer() {
         guard let date = started else { return }
         let s = max(0,Int(Date().timeIntervalSince(date)))
-        updateStatusIcon()
         item.button?.title = String(format:"%02d:%02d:%02d",s/3600,(s/60)%60,s%60)
     }
     func stopRecording() async {
         guard let r = recorder, !busy else { return }
         setBusy(true); timer?.invalidate(); timer = nil
-        status.stringValue = "Сохранение…"
-        do { try await r.stop(); status.stringValue = "Видео сохранено" }
-        catch { status.stringValue = "Ошибка записи"; alert(error) }
+        recordButton?.title = "Сохранение…"
+        stopItem.title = "Сохранение…"
+        do { try await r.stop() }
+        catch { alert(error) }
         recorder = nil; recording = false; started = nil
         regionBorderView?.recording = false
-        start.title = "Начать запись"; stopItem.title = start.title; recordButton?.title = "Запись"; updateStatusIcon()
+        stopItem.title = "Начать запись"; recordButton?.title = "Запись"; updateStatusIcon()
         setBusy(false); if isBoard { canvas?.makeKeyAndOrderFront(nil) } else { chooseTool(.cursor) }; toolbar?.orderFrontRegardless()
     }
     func alert(_ error: Error) {
