@@ -43,6 +43,7 @@ trap 'exit 143' TERM
 app="$stage/Vihvater.app"
 mkdir -p "$app/Contents/MacOS" "$app/Contents/Resources" "$stage/AppIcon.iconset"
 cp Info.plist "$app/Contents/Info.plist"
+cp Resources/Ink.metal "$app/Contents/Resources/Ink.metal"
 /usr/bin/plutil -lint "$app/Contents/Info.plist"
 sdk="$(xcrun --sdk macosx --show-sdk-path)"
 swift_flags=(-swift-version 5 -O -whole-module-optimization)
@@ -56,6 +57,7 @@ for arch in "${archs[@]}"; do
     -target "$arch-apple-macos13.0" Sources/*.swift \
     -framework AppKit -framework ScreenCaptureKit -framework AVFoundation \
     -framework VideoToolbox -framework CoreMedia -framework CoreVideo -framework AudioToolbox \
+    -framework Metal -framework QuartzCore \
     -o "$stage/Vihvater-$arch"
 done
 if [[ "$universal" == 1 ]]; then

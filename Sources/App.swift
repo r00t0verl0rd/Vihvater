@@ -425,6 +425,7 @@ final class App: NSObject, NSApplicationDelegate, NSWindowDelegate, NSPopoverDel
         if let canvas = canvas {
             if isBoard { canvas.makeKeyAndOrderFront(nil) }
             else { canvas.orderFrontRegardless() }
+            ink?.requestRender()
             toolbar?.orderFrontRegardless()
             syncCanvasControls()
         } else if let screen = selectedScreen {
@@ -502,7 +503,7 @@ final class App: NSObject, NSApplicationDelegate, NSWindowDelegate, NSPopoverDel
         if isBoard, let canvas = canvas {
             closeSettings()
             canvas.makeKeyAndOrderFront(nil); toolbar?.orderFrontRegardless()
-            if let ink = ink { canvas.makeFirstResponder(ink) }
+            if let ink = ink { canvas.makeFirstResponder(ink); ink.requestRender() }
             syncCanvasControls()
             return
         }
@@ -564,7 +565,13 @@ final class App: NSObject, NSApplicationDelegate, NSWindowDelegate, NSPopoverDel
             p.isMovable = true
             p.isMovableByWindowBackground = false
         }
-        let view = InkView(frame: CGRect(origin: .zero,size: frame.size))
+        let view:InkView
+        do {
+            view=InkView(frame:CGRect(origin:.zero,size:frame.size),renderer:try MetalInkRenderer())
+        } catch {
+            alert(error)
+            return
+        }
         view.autoresizingMask = [.width,.height]; view.paper = board ? boardPaper : nil
         currentTool = board ? .inkBrush : .cursor
         view.ink = currentColor
@@ -582,6 +589,7 @@ final class App: NSObject, NSApplicationDelegate, NSWindowDelegate, NSPopoverDel
         ink = view; canvas = p
         p.ignoresMouseEvents = !board
         if board { p.makeKeyAndOrderFront(nil); p.makeFirstResponder(view) } else { p.orderFrontRegardless() }
+        view.requestRender()
         closeSettings()
         toolbar?.orderOut(nil)
         createToolbar(screen: screen)
@@ -692,7 +700,7 @@ final class App: NSObject, NSApplicationDelegate, NSWindowDelegate, NSPopoverDel
         guard isBoard, let rgb = color.usingColorSpace(.sRGB) else { return }
         let opaque = rgb.withAlphaComponent(1)
         // Background edits must not silently alter the selected ink color.
-        boardPaper = opaque; ink?.paper = opaque; ink?.needsDisplay = true
+        boardPaper = opaque; ink?.paper = opaque
         canvas?.backgroundColor = opaque
         defaults.set([Double(rgb.redComponent), Double(rgb.greenComponent), Double(rgb.blueComponent)], forKey: "boardPaper")
         defaults.set([Double(paperPosition.hue),Double(paperPosition.saturation),Double(paperPosition.brightness)],forKey:"paperHSV")
@@ -1125,7 +1133,10 @@ final class App: NSObject, NSApplicationDelegate, NSWindowDelegate, NSPopoverDel
         if toolControl?.selectedSegment != tool.rawValue { toolControl?.selectedSegment = tool.rawValue }
         let ignore = !isBoard && tool == .cursor
         if canvas?.ignoresMouseEvents != ignore { canvas?.ignoresMouseEvents = ignore }
-        if !isBoard && tool != .cursor && canvas?.isVisible != true { canvas?.orderFrontRegardless() }
+        if !isBoard && tool != .cursor && canvas?.isVisible != true {
+            canvas?.orderFrontRegardless()
+            ink?.requestRender()
+        }
         syncCanvasControls()
         ink?.updateCursorUnderPointer()
     }

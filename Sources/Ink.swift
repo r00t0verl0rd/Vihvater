@@ -1,5 +1,7 @@
 import AppKit
 import CoreGraphics
+import QuartzCore
+@preconcurrency import Metal
 
 enum DrawingTool: Int {
     case inkBrush, eraser, cursor
@@ -17,92 +19,78 @@ enum DrawingTool: Int {
     }
 }
 
-// A tilted, rounded nib. At zero it is circular; at full bend its
-// minor axis is 22% of its major axis. Both the cursor and swept outline
-// use the same ellipse, including the pressure-scaled radii.
-private enum InkNib {
-    private static let q: CGFloat = 0.7071067811865476
-    static func ratio(_ bend: CGFloat) -> CGFloat { 1-0.78*max(0,min(1,bend)) }
-    static func append(_ path: CGMutablePath,at p: CGPoint,radius r: CGFloat,ratio: CGFloat) {
-        if ratio >= 0.9999 {
-            path.move(to:CGPoint(x:p.x+r,y:p.y))
-            path.addArc(center:p,radius:r,startAngle:0,endAngle:.pi*2,clockwise:false)
-        } else {
-            let major = q*r, minor = major*ratio
-            let transform = CGAffineTransform(a:major,b:-major,c:minor,d:minor,tx:p.x,ty:p.y)
-            path.move(to:CGPoint(x:1,y:0),transform:transform)
-            path.addArc(center:.zero,radius:1,startAngle:0,endAngle:.pi*2,clockwise:false,transform:transform)
-        }
-        path.closeSubpath()
-    }
-    // Support vector of the ellipse in the segment normal direction.
-    // The swept ribbon touches both ellipses tangentially rather than
-    // stacking separated dabs or approximating them with round caps.
-    static func support(nx: CGFloat,ny: CGFloat,ratio: CGFloat) -> CGPoint {
-        if ratio >= 0.9999 { return CGPoint(x:nx,y:ny) }
-        let u = q*(nx-ny),v = q*(nx+ny)
-        let r2 = ratio*ratio
-        let denominator = max(0.0001,sqrt(u*u+r2*v*v))
-        return CGPoint(x:q*(u+r2*v)/denominator,y:q*(-u+r2*v)/denominator)
-    }
-}
-
 final class InkView: NSView {
-    private struct Sample {
-        var point: CGPoint
-        var radius: CGFloat
+    private let renderer:MetalInkRenderer
+    private let metalLayer=CAMetalLayer()
+    private var renderScheduled=false
+    private var renderPending=true
+    private var inFlight=0
+    private var strokes:[MetalInkStroke]=[]
+    private var undone:[MetalInkStroke]=[]
+    private var active:MetalInkStroke?
+    private var cleared:(strokes:[MetalInkStroke],undone:[MetalInkStroke])?
+    var onHistoryChange:(()->Void)?
+    var canRestoreClear:Bool { cleared != nil }
+    var canClearDrawing:Bool { active == nil && (canRestoreClear || !strokes.isEmpty) }
+    var paper:NSColor?=NSColor(srgbRed:0.11,green:0.11,blue:0.12,alpha:1) {
+        didSet { if oldValue != paper { requestRender() } }
     }
-    // Fixed-size batches keep long eraser gestures cheap to redraw.
-    private final class EraserBatch {
-        let path = CGMutablePath()
-        var bounds = CGRect.null
-        var count = 0
+    override var isFlipped:Bool { true }
+    override var acceptsFirstResponder:Bool { true }
+    override func acceptsFirstMouse(for event:NSEvent)->Bool { true }
+    init(frame:CGRect,renderer:MetalInkRenderer) {
+        self.renderer=renderer
+        super.init(frame:frame)
+        metalLayer.device=renderer.device
+        metalLayer.pixelFormat = .bgra8Unorm
+        metalLayer.framebufferOnly=true
+        metalLayer.isOpaque=false
+        metalLayer.colorspace=CGColorSpace(name:CGColorSpace.sRGB)
+        metalLayer.maximumDrawableCount=3
+        metalLayer.allowsNextDrawableTimeout=true
+        wantsLayer=true
+        layer=metalLayer
     }
-    private final class Stroke {
-        let color: NSColor
-        let width: CGFloat
-        let tool: DrawingTool
-        let smoothing: CGFloat
-        let pressureAllowed: Bool
-        let sensitivity: CGFloat = 1
-        let trail: CGFloat = 1
-        let glow: CGFloat
-        let nibRatio: CGFloat
-        var usesPressure = false
-        var samples: [Sample] = []
-        var eraserBatches: [EraserBatch] = []
-        var committed = CGMutablePath()
-        var tail = CGMutablePath()
-        var committedCount = 0
-        var committedBounds = CGRect.null
-        var tailBounds = CGRect.null
-        var raw = CGPoint.zero
-        var timestamp: TimeInterval = 0
-        var pressure: CGFloat = 0.5
-        var speed: CGFloat = 0
-        // A tight luminous core plus a broader halo. Width and strength
-        // are independent of the stroke's physical geometry.
-        var glowPower: CGFloat { pow(max(0,min(1,glow)),0.9) }
-        var nearBlur: CGFloat { max(0.5,min(32,width*(0.35+0.55*glowPower))) }
-        var farBlur: CGFloat { max(0.5,min(72,width*(0.45+2.1*glowPower))) }
-        var eraserBlur: CGFloat { max(0.5,min(48,width*0.5*glowPower)) }
-        var glowPadding: CGFloat {
-            guard glow > 0 else { return 0 }
-            if tool == .eraser { return ceil(eraserBlur*4+8) }
-            return tool == .inkBrush ? ceil(farBlur*4+8) : 0
-        }
-        var bounds: CGRect {
-            let b = committedBounds.union(tailBounds)
-            return b.insetBy(dx:-glowPadding,dy:-glowPadding)
-        }
-        init(color: NSColor, width: CGFloat, tool: DrawingTool,
-             smoothing: CGFloat, pressureAllowed: Bool, glow: CGFloat, bend: CGFloat) {
-            self.color = color; self.width = width; self.tool = tool
-            self.smoothing = smoothing; self.pressureAllowed = pressureAllowed
-            self.glow = glow
-            self.nibRatio = tool == .inkBrush ? InkNib.ratio(bend) : 1
-        }
+    required init?(coder:NSCoder) { return nil }
+    override func layout() { super.layout(); requestRender() }
+    override func setFrameSize(_ newSize:NSSize) {
+        super.setFrameSize(newSize)
+        requestRender()
     }
+    override func viewDidChangeBackingProperties() {
+        super.viewDidChangeBackingProperties()
+        requestRender()
+    }
+    // Coalesce input events into a single submission. Allow at most two
+    // in-flight frames so an overloaded GPU cannot queue seconds of input.
+    func requestRender() {
+        renderPending=true
+        guard !renderScheduled,inFlight<2 else { return }
+        renderScheduled=true
+        DispatchQueue.main.async { [weak self] in self?.renderIfNeeded() }
+    }
+    private func renderIfNeeded() {
+        renderScheduled=false
+        guard renderPending,inFlight<2,let window=window,window.isVisible,
+              bounds.width>0,bounds.height>0 else { return }
+        let backing=window.backingScaleFactor
+        let size=CGSize(width:ceil(bounds.width*backing),height:ceil(bounds.height*backing))
+        if metalLayer.drawableSize != size { metalLayer.drawableSize=size }
+        if metalLayer.contentsScale != backing { metalLayer.contentsScale=backing }
+        renderPending=false
+        let submitted=renderer.draw(layer:metalLayer,backing:backing,
+            strokes:cleared?.strokes ?? strokes,active:active,hiddenHistory:cleared != nil,
+            paper:paper,geometry:geometryVisible) { [weak self] in
+                DispatchQueue.main.async {
+                    guard let self=self else { return }
+                    self.inFlight=max(0,self.inFlight-1)
+                    if self.renderPending { self.requestRender() }
+                }
+            }
+        if submitted { inFlight+=1 }
+        else { renderPending=true }
+    }
+    private var tool:DrawingTool = .inkBrush
     var ink = NSColor.systemBlue
     private var thickness: CGFloat = 4
     var pressureEnabled = true
@@ -123,7 +111,7 @@ final class InkView: NSView {
         if oldValue != allowWindowDrag && !allowWindowDrag {
             let wasVisible = geometryVisible
             optionGeometry = false; geometryStart = nil
-            if wasVisible { needsDisplay = true }
+            if wasVisible { requestRender() }
             refreshDrawingCursor()
         }
     } }
@@ -133,7 +121,7 @@ final class InkView: NSView {
         let next = allowWindowDrag && flags.contains(.option)
         if next != optionGeometry {
             optionGeometry = next
-            needsDisplay = true
+            requestRender()
             window?.invalidateCursorRects(for:self)
         }
         if geometryStart != nil { changeGeometry(keepingAspect:flags.contains(.shift)) }
@@ -144,7 +132,7 @@ final class InkView: NSView {
         super.flagsChanged(with:event)
     }
     var editingGeometry = false { didSet {
-        if oldValue != editingGeometry { needsDisplay = true; refreshDrawingCursor() }
+        if oldValue != editingGeometry { requestRender(); refreshDrawingCursor() }
     } }
     var onGeometryEnd: (() -> Void)?
     private var geometryStart: (mouse: CGPoint, frame: CGRect, screen: CGRect, edges: Int)?
@@ -190,6 +178,7 @@ final class InkView: NSView {
         super.viewDidMoveToWindow()
         window?.acceptsMouseMovedEvents = true
         refreshDrawingCursor()
+        requestRender()
     }
     private func cursor(at point: CGPoint) -> NSCursor {
         if geometryVisible {
@@ -221,7 +210,7 @@ final class InkView: NSView {
         let next = allowWindowDrag && event.modifierFlags.contains(.option)
         if next != optionGeometry {
             optionGeometry = next
-            needsDisplay = true
+            requestRender()
             window?.invalidateCursorRects(for:self)
         }
         // Tracking events carry the actual receiver even on non-key overlays.
@@ -235,7 +224,7 @@ final class InkView: NSView {
     override func mouseExited(with event: NSEvent) {
         // Leave the next window's cursor alone.
         if geometryStart == nil && optionGeometry {
-            optionGeometry = false; needsDisplay = true; window?.invalidateCursorRects(for:self)
+            optionGeometry = false; requestRender(); window?.invalidateCursorRects(for:self)
         }
     }
     private func drawingCursor() -> NSCursor {
@@ -246,7 +235,7 @@ final class InkView: NSView {
         let diameter = selectedTool.nominalDiameter(thickness)
         let radius = diameter/2
         let erasing = selectedTool == .eraser
-        let ratio = erasing ? CGFloat(1) : InkNib.ratio(nibBend)
+        let ratio = erasing ? CGFloat(1) : 1-0.78*max(0,min(1,nibBend))
         let side = ceil(diameter + (erasing ? 8 : 28))
         // Flipped drawing coordinates and top-left hot spot share an origin.
         let center = CGPoint(x:radius+4,y:radius+(erasing ? 4 : 24))
@@ -259,18 +248,13 @@ final class InkView: NSView {
             }
             // Exact nominal diameter in points; nothing is filled inside the
             // ring. At low pen pressure the actual ink can be narrower.
-            let nib = CGMutablePath()
-            InkNib.append(nib,at:center,radius:radius,ratio:ratio)
-            if let ctx = NSGraphicsContext.current?.cgContext {
-                ctx.saveGState()
-                ctx.setStrokeColor(NSColor.black.cgColor)
-                ctx.setLineWidth(2.9)
-                ctx.addPath(nib); ctx.strokePath()
-                ctx.setStrokeColor(NSColor.white.cgColor)
-                ctx.setLineWidth(0.9)
-                ctx.addPath(nib); ctx.strokePath()
-                ctx.restoreGState()
-            }
+            // AppKit cursor artwork only; canvas pixels are never drawn here.
+            let nib = NSBezierPath(ovalIn:CGRect(x:-radius,y:-radius*ratio,width:diameter,height:diameter*ratio))
+            let transform = AffineTransform(translationByX:center.x,byY:center.y)
+            var rotation = AffineTransform(rotationByDegrees:-45)
+            rotation.append(transform)
+            nib.transform(using:rotation)
+            outline(nib,width:0.9)
             guard !erasing else { return true }
 
             // Place the small tool silhouette above/right of the ring so it
@@ -306,27 +290,6 @@ final class InkView: NSView {
         let cursor = NSCursor(image:image,hotSpot:center)
         cachedCursor = cursor
         return cursor
-    }
-    private func drawGeometryHandles() {
-        let border = bounds.insetBy(dx:2,dy:2)
-        NSColor.systemBlue.setStroke()
-        let path = NSBezierPath(rect:border); path.lineWidth = 3; path.stroke()
-        NSColor.white.setFill()
-        for x in [CGFloat(6),bounds.midX,bounds.maxX-6] {
-            for y in [CGFloat(6),bounds.midY,bounds.maxY-6] {
-                if x == bounds.midX && y == bounds.midY { continue }
-                NSBezierPath(roundedRect:CGRect(x:x-4,y:y-4,width:8,height:8),xRadius:2,yRadius:2).fill()
-            }
-        }
-        let title = "⌥ края — размер · ⌥⇧ — пропорции · внутри — перемещение" as NSString
-        let attrs: [NSAttributedString.Key:Any] = [.font:NSFont.systemFont(ofSize:13,weight:.medium),.foregroundColor:NSColor.white]
-        let size = title.size(withAttributes:attrs)
-        if bounds.width > size.width+30 {
-            let bubble = CGRect(x:bounds.midX-size.width/2-12,y:14,width:size.width+24,height:size.height+12)
-            NSColor.black.withAlphaComponent(0.75).setFill()
-            NSBezierPath(roundedRect:bubble,xRadius:7,yRadius:7).fill()
-            title.draw(at:CGPoint(x:bubble.minX+12,y:bubble.minY+6),withAttributes:attrs)
-        }
     }
     private func changeGeometry(keepingAspect: Bool) {
         guard let start = geometryStart,let window = window else { return }
@@ -376,409 +339,9 @@ final class InkView: NSView {
             window.setFrameOrigin(next.origin)
         } else {
             window.setFrame(next,display:false)
-            needsDisplay = true
+            requestRender()
         }
     }
-    private let smoothing: CGFloat = 1
-    private(set) var tool: DrawingTool = .inkBrush
-    var paper: NSColor? = NSColor(srgbRed: 0.11, green: 0.11, blue: 0.12, alpha: 1) { didSet { needsDisplay = true } }
-    private var strokes: [Stroke] = []
-    private var undone: [Stroke] = []
-    private var active: Stroke?
-    private var cachedInkContext: CGContext?
-    private var cachedInkImage: CGImage?
-    private var cachedInkExtent = CGSize.zero
-    private var cachedInkCount = 0
-    private var cachedBackingScale: CGFloat = 0
-
-    // A compact before/after patch for the last actions, not a full canvas
-    // snapshot. Each patch is independent of the main bitmap's storage.
-    // Undo and redo swap the patch with the currently visible pixels.
-    private struct HistoryPatch {
-        let stroke: Stroke
-        let pixels: CGRect
-        let image: CGImage
-        let before: Bool
-        var bytes: Int { image.bytesPerRow*image.height }
-    }
-    private var historyPatches:[HistoryPatch] = []
-    private var historyBytes = 0
-    private let historyBudget = 32*1024*1024
-    private func removePatch(at index:Int) -> HistoryPatch {
-        let patch = historyPatches.remove(at:index)
-        historyBytes -= patch.bytes
-        return patch
-    }
-    private func storePatch(_ patch:HistoryPatch) {
-        if let index = historyPatches.firstIndex(where:{ $0.stroke === patch.stroke }) {
-            _ = removePatch(at:index)
-        }
-        guard patch.bytes <= historyBudget else { return }
-        while !historyPatches.isEmpty &&
-              (historyBytes+patch.bytes > historyBudget || historyPatches.count >= 80) {
-            _ = removePatch(at:0)
-        }
-        historyPatches.append(patch)
-        historyBytes += patch.bytes
-    }
-    private func takePatch(for stroke:Stroke,before:Bool) -> HistoryPatch? {
-        guard let index = historyPatches.lastIndex(where:{ $0.stroke === stroke && $0.before == before }) else {
-            return nil
-        }
-        return removePatch(at:index)
-    }
-    private func discardRedoPatches() {
-        // A new stroke invalidates only the redo branch, not undo history.
-        for index in historyPatches.indices.reversed() where !historyPatches[index].before {
-            _ = removePatch(at:index)
-        }
-    }
-    private func discardInkCache() {
-        cachedInkImage = nil
-        cachedInkContext = nil
-        cachedInkCount = 0
-        cachedInkExtent = .zero
-        historyPatches.removeAll()
-        historyBytes = 0
-    }
-
-    private func pixelRect(for stroke:Stroke,in bitmap:CGContext) -> CGRect {
-        let scale = CGFloat(bitmap.width)/cachedInkExtent.width
-        let rect = stroke.bounds.insetBy(dx:-4,dy:-4)
-        guard !rect.isNull,!rect.isEmpty else { return .null }
-        let pixels = CGRect(x:rect.minX*scale,y:rect.minY*scale,
-                            width:rect.width*scale,height:rect.height*scale).integral
-        return pixels.intersection(CGRect(x:0,y:0,width:bitmap.width,height:bitmap.height))
-    }
-    private func logicalRect(_ pixels:CGRect,in bitmap:CGContext) -> CGRect {
-        let scale = CGFloat(bitmap.width)/cachedInkExtent.width
-        return CGRect(x:pixels.minX/scale,y:pixels.minY/scale,
-                      width:pixels.width/scale,height:pixels.height/scale)
-    }
-    private func capturePatch(for stroke:Stroke,pixels:CGRect,before:Bool,in bitmap:CGContext) -> HistoryPatch? {
-        guard !pixels.isNull,!pixels.isEmpty else { return nil }
-        let w = Int(pixels.width),h = Int(pixels.height)
-        guard w > 0,h > 0,w <= historyBudget/4/h else { return nil }
-        // Copy the same top-down pixel rows as CGImage.cropping, directly
-        // from the RGBA bitmap. Do not snapshot the entire canvas just to
-        // save a small undo region.
-        guard let copy = CGContext(data:nil,width:w,height:h,bitsPerComponent:8,bytesPerRow:0,
-                  space:bitmap.colorSpace ?? CGColorSpaceCreateDeviceRGB(),
-                  bitmapInfo:bitmap.bitmapInfo.rawValue),
-              let src = bitmap.data,let dst = copy.data,
-              bitmap.bitsPerPixel == 32,copy.bitsPerPixel == 32 else { return nil }
-        bitmap.flush()
-        let offsetX = Int(pixels.minX)*4
-        let offsetY = Int(pixels.minY)
-        for row in 0..<h {
-            dst.advanced(by:row*copy.bytesPerRow).copyMemory(
-                from:src.advanced(by:(offsetY+row)*bitmap.bytesPerRow+offsetX),
-                byteCount:w*4)
-        }
-        guard let image = copy.makeImage() else { return nil }
-        return HistoryPatch(stroke:stroke,pixels:pixels,image:image,before:before)
-    }
-    private func restorePatch(_ patch:HistoryPatch,in bitmap:CGContext) {
-        let rect = logicalRect(patch.pixels,in:bitmap)
-        bitmap.saveGState()
-        bitmap.clip(to:rect)
-        bitmap.setBlendMode(.copy)
-        bitmap.interpolationQuality = .none
-        bitmap.translateBy(x:rect.minX,y:rect.maxY)
-        bitmap.scaleBy(x:1,y:-1)
-        bitmap.draw(patch.image,in:CGRect(origin:.zero,size:rect.size))
-        bitmap.restoreGState()
-    }
-    private func appendCachedStroke(_ stroke:Stroke,in bitmap:CGContext) {
-        let pixels = pixelRect(for:stroke,in:bitmap)
-        let patch = capturePatch(for:stroke,pixels:pixels,before:true,in:bitmap)
-        cachedInkImage = nil
-        if let patch = patch { storePatch(patch) }
-        if !pixels.isNull,!pixels.isEmpty {
-            bitmap.saveGState()
-            bitmap.clip(to:logicalRect(pixels,in:bitmap))
-            render(stroke,bitmap)
-            bitmap.restoreGState()
-        }
-        cachedInkCount += 1
-    }
-    private func undoCachedStroke(_ stroke:Stroke) {
-        // The vector history has already removed this stroke. If it has
-        // not yet been painted, there is nothing to undo in the bitmap.
-        guard let bitmap = cachedInkContext,cachedInkCount == strokes.count+1 else { return }
-        let pixels = pixelRect(for:stroke,in:bitmap)
-        if let before = takePatch(for:stroke,before:true) {
-            let after = capturePatch(for:stroke,pixels:before.pixels,before:false,in:bitmap)
-            cachedInkImage = nil
-            restorePatch(before,in:bitmap)
-            if let after = after { storePatch(after) }
-        } else if !pixels.isNull,!pixels.isEmpty {
-            // Evicted history: recomposite only the affected rectangle,
-            // not the entire drawing. Offscreen glow generation already
-            // includes the required margin beyond the clip.
-            cachedInkImage = nil
-            let rect = logicalRect(pixels,in:bitmap)
-            bitmap.saveGState()
-            bitmap.clip(to:rect)
-            bitmap.clear(rect)
-            for earlier in strokes where earlier.bounds.insetBy(dx:-2,dy:-2).intersects(rect) {
-                render(earlier,bitmap)
-            }
-            bitmap.restoreGState()
-        }
-        cachedInkCount -= 1
-    }
-    private func redoCachedStroke(_ stroke:Stroke) {
-        guard let bitmap = cachedInkContext,cachedInkCount == strokes.count-1 else { return }
-        if let after = takePatch(for:stroke,before:false) {
-            let before = capturePatch(for:stroke,pixels:after.pixels,before:true,in:bitmap)
-            cachedInkImage = nil
-            restorePatch(after,in:bitmap)
-            if let before = before { storePatch(before) }
-            cachedInkCount += 1
-        } else {
-            appendCachedStroke(stroke,in:bitmap)
-        }
-    }
-    private func completedInkImage() -> CGImage? {
-        // Clear/restore can retain the finished bitmap without displaying
-        // it. Keep an empty cache after undoing the last stroke for redo.
-        guard !strokes.isEmpty else { return nil }
-        let backing = window?.backingScaleFactor ?? 1
-        if cachedInkCount > strokes.count || cachedBackingScale != backing ||
-            bounds.width > cachedInkExtent.width || bounds.height > cachedInkExtent.height {
-            discardInkCache()
-        }
-        if cachedInkContext == nil {
-            // Allocate for the canvas, not for unused desktop pixels.
-            // Keep the native backing scale (normally 2x on Retina).
-            // Preserve offscreen vector history when the board is shrunk.
-            // Round allocations in blocks to avoid reallocating on every
-            // small resize; fall back to direct vectors above the budget.
-            let screen = window?.screen?.frame.size ?? bounds.size
-            let logicalWidth = ceil(max(bounds.width,min(screen.width,ceil(bounds.width/128)*128)))
-            let logicalHeight = ceil(max(bounds.height,min(screen.height,ceil(bounds.height/128)*128)))
-            guard logicalWidth > 0,logicalHeight > 0,backing > 0 else { return nil }
-            let scale = backing
-            let w = Int(ceil(logicalWidth*scale)), h = Int(ceil(logicalHeight*scale))
-            guard w > 0,h > 0,w <= (64*1024*1024/4)/h else { return nil }
-            guard let bitmap = CGContext(data:nil,width:w,height:h,bitsPerComponent:8,bytesPerRow:0,
-                space:CGColorSpace(name:CGColorSpace.sRGB) ?? CGColorSpaceCreateDeviceRGB(),
-                bitmapInfo:CGImageAlphaInfo.premultipliedLast.rawValue) else { return nil }
-            cachedInkContext = bitmap
-            cachedBackingScale = backing
-            cachedInkExtent = CGSize(width:CGFloat(w)/scale,height:CGFloat(h)/scale)
-            bitmap.translateBy(x:0,y:CGFloat(h))
-            bitmap.scaleBy(x:scale,y:-scale)
-            bitmap.setAllowsAntialiasing(true)
-            bitmap.setShouldAntialias(true)
-        }
-        guard let bitmap = cachedInkContext else { return nil }
-        if cachedInkCount < strokes.count {
-            for index in cachedInkCount..<strokes.count {
-                appendCachedStroke(strokes[index],in:bitmap)
-            }
-        }
-        if cachedInkImage == nil { cachedInkImage = bitmap.makeImage() }
-        return cachedInkImage
-    }
-    private func drawCompletedInk(_ image: CGImage,in ctx: CGContext) {
-        ctx.saveGState()
-        ctx.translateBy(x:0,y:cachedInkExtent.height)
-        ctx.scaleBy(x:1,y:-1)
-        // The image and destination have matching pixel grids.
-        ctx.interpolationQuality = .none
-        ctx.draw(image,in:CGRect(origin:.zero,size:cachedInkExtent))
-        ctx.restoreGState()
-    }
-    // Composite the eraser against the unchanged pre-gesture pixels.
-    // Allocate only the dirty region, not an entire transparent canvas.
-    private func drawEraserPreview(_ stroke:Stroke,image:CGImage,dirty:CGRect,in ctx:CGContext) -> Bool {
-        guard cachedInkExtent.width > 0 else { return false }
-        let scale = CGFloat(image.width)/cachedInkExtent.width
-        let region = dirty.intersection(CGRect(origin:.zero,size:cachedInkExtent))
-        guard !region.isNull,!region.isEmpty else { return true }
-        let pixels = CGRect(x:region.minX*scale,y:region.minY*scale,
-                            width:region.width*scale,height:region.height*scale).integral
-            .intersection(CGRect(x:0,y:0,width:image.width,height:image.height))
-        guard !pixels.isNull,!pixels.isEmpty else { return true }
-        let w = Int(pixels.width),h = Int(pixels.height)
-        guard w > 0,h > 0,w <= (12*1024*1024/4)/h,
-              let crop = image.cropping(to:pixels),
-              let scratch = CGContext(data:nil,width:w,height:h,bitsPerComponent:8,bytesPerRow:0,
-                  space:image.colorSpace ?? CGColorSpaceCreateDeviceRGB(),
-                  bitmapInfo:CGImageAlphaInfo.premultipliedLast.rawValue) else { return false }
-        scratch.interpolationQuality = .none
-        scratch.draw(crop,in:CGRect(x:0,y:0,width:w,height:h))
-        let rect = CGRect(x:pixels.minX/scale,y:pixels.minY/scale,
-                          width:pixels.width/scale,height:pixels.height/scale)
-        scratch.translateBy(x:0,y:CGFloat(h))
-        scratch.scaleBy(x:scale,y:-scale)
-        scratch.translateBy(x:-rect.minX,y:-rect.minY)
-        scratch.setAllowsAntialiasing(true)
-        scratch.setShouldAntialias(true)
-        render(stroke,scratch)
-        guard let preview = scratch.makeImage() else { return false }
-        ctx.saveGState()
-        ctx.translateBy(x:rect.minX,y:rect.maxY)
-        ctx.scaleBy(x:1,y:-1)
-        ctx.interpolationQuality = .none
-        ctx.draw(preview,in:CGRect(origin:.zero,size:rect.size))
-        ctx.restoreGState()
-        return true
-    }
-    // Keep only the most recent clear, until another stroke begins.
-    private var cleared: (strokes:[Stroke],undone:[Stroke])?
-    var onHistoryChange: (() -> Void)?
-    var canRestoreClear: Bool { cleared != nil }
-    var canClearDrawing: Bool { active == nil && (canRestoreClear || !strokes.isEmpty) }
-    override var isFlipped: Bool { true }
-    override var acceptsFirstResponder: Bool { true }
-    override func acceptsFirstMouse(for event: NSEvent?) -> Bool { true }
-
-    override func draw(_ dirtyRect: NSRect) {
-        guard let ctx = NSGraphicsContext.current?.cgContext else { return }
-        ctx.saveGState()
-        ctx.clear(dirtyRect)
-        (paper ?? NSColor.black.withAlphaComponent(0.01)).setFill(); dirtyRect.fill()
-        // Reuse finished ink; only the active stroke is rendered on pointer
-        // events. A separate layer is needed only for a live eraser or fallback.
-        if let image = completedInkImage() {
-            if let active = active,active.tool == .eraser {
-                if !drawEraserPreview(active,image:image,dirty:dirtyRect,in:ctx) {
-                    ctx.saveGState()
-                    ctx.clip(to:dirtyRect)
-                    ctx.beginTransparencyLayer(auxiliaryInfo:nil)
-                    drawCompletedInk(image,in:ctx)
-                    render(active,ctx)
-                    ctx.endTransparencyLayer()
-                    ctx.restoreGState()
-                }
-            } else {
-                drawCompletedInk(image,in:ctx)
-                if let active = active { render(active,ctx,preview:true) }
-            }
-        } else if !strokes.isEmpty || active != nil {
-            ctx.beginTransparencyLayer(auxiliaryInfo:nil)
-            for stroke in strokes where stroke.bounds.insetBy(dx:-2,dy:-2).intersects(dirtyRect) {
-                render(stroke,ctx)
-            }
-            if let active = active { render(active,ctx,preview:true) }
-            ctx.endTransparencyLayer()
-        }
-        ctx.restoreGState()
-        if geometryVisible { drawGeometryHandles() }
-    }
-
-    private func fillStroke(_ stroke: Stroke,in ctx: CGContext,margin: CGFloat = 0) {
-        if stroke.tool == .eraser {
-            let clip = ctx.boundingBoxOfClipPath.insetBy(dx:-margin-2,dy:-margin-2)
-            for batch in stroke.eraserBatches where batch.bounds.intersects(clip) {
-                ctx.addPath(batch.path)
-            }
-        } else {
-            ctx.addPath(stroke.committed); ctx.addPath(stroke.tail)
-        }
-        // A single nonzero-winding fill prevents overlapping samples from
-        // applying 50% opacity repeatedly in the same gesture.
-        ctx.fillPath(using:.winding)
-    }
-
-    // Compute the full falloff in a padded bitmap, not in the clipped
-    // transparency layer of an AppKit dirty rect. Limit work to the visible
-    // clip plus a halo margin and cap the temporary allocation.
-    private func effectImage(_ stroke: Stroke,clip: CGRect,backingScale:CGFloat,preview:Bool = false) -> (CGImage,CGRect)? {
-        let padding = stroke.glowPadding
-        let rect = stroke.bounds.intersection(clip.insetBy(dx:-padding,dy:-padding)).integral
-        guard !rect.isNull,!rect.isEmpty,rect.width.isFinite,rect.height.isFinite else { return nil }
-        // Blur is low-frequency: a smaller live surface is sufficient for
-        // wide luminous strokes. Final cached ink uses the normal budget.
-        let broadPreview = preview && stroke.tool == .inkBrush && stroke.farBlur >= 24
-        let limit: CGFloat = broadPreview ? 700_000 : 3_140_000
-        let preferred = broadPreview ? min(backingScale,0.75) : backingScale
-        let scale = min(preferred,sqrt(limit/(rect.width*rect.height)))
-        guard scale > 0 else { return nil }
-        let w = max(1,Int(ceil(rect.width*scale)))
-        let h = max(1,Int(ceil(rect.height*scale)))
-        guard let bitmap = CGContext(data:nil,width:w,height:h,bitsPerComponent:8,bytesPerRow:0,
-              space:CGColorSpace(name:CGColorSpace.sRGB) ?? CGColorSpaceCreateDeviceRGB(),
-              bitmapInfo:CGImageAlphaInfo.premultipliedLast.rawValue) else { return nil }
-        bitmap.translateBy(x:0,y:CGFloat(h))
-        bitmap.scaleBy(x:scale,y:-scale)
-        bitmap.translateBy(x:-rect.minX,y:-rect.minY)
-        bitmap.setAllowsAntialiasing(true)
-        bitmap.setShouldAntialias(true)
-        let erasing = stroke.tool == .eraser
-        let opaque = erasing ? NSColor.black : stroke.color.withAlphaComponent(1)
-        bitmap.setFillColor(opaque.cgColor)
-        let power = stroke.glowPower
-        if erasing {
-            bitmap.setShadow(offset:.zero,blur:stroke.eraserBlur*scale,
-                color:opaque.withAlphaComponent(power).cgColor)
-            fillStroke(stroke,in:bitmap,margin:padding)
-        } else {
-            bitmap.setShadow(offset:.zero,blur:stroke.farBlur*scale,
-                color:opaque.withAlphaComponent(min(1,power*1.25)).cgColor)
-            fillStroke(stroke,in:bitmap)
-            bitmap.setShadow(offset:.zero,blur:stroke.nearBlur*scale,
-                color:opaque.withAlphaComponent(min(1,power*1.1)).cgColor)
-            fillStroke(stroke,in:bitmap)
-        }
-        guard let image = bitmap.makeImage() else { return nil }
-        return (image,CGRect(x:rect.minX,y:rect.minY,width:CGFloat(w)/scale,height:CGFloat(h)/scale))
-    }
-    private func render(_ stroke: Stroke, _ ctx: CGContext,preview:Bool = false) {
-        ctx.saveGState()
-        defer { ctx.restoreGState() }
-        let erasing = stroke.tool == .eraser
-        if erasing {
-            ctx.setBlendMode(.destinationOut)
-            if stroke.glow > 0 {
-                let scale = max(1,abs(ctx.convertToDeviceSpace(CGSize(width:1,height:0)).width))
-                if let (image,rect) = effectImage(stroke,clip:ctx.boundingBoxOfClipPath,backingScale:scale) {
-                    // The mask already contains an opaque core and soft edge.
-                    // Apply density to the combined mask exactly once.
-                    ctx.setAlpha(stroke.color.alphaComponent)
-                    ctx.translateBy(x:rect.minX,y:rect.maxY)
-                    ctx.scaleBy(x:1,y:-1)
-                    ctx.interpolationQuality = .high
-                    ctx.draw(image,in:CGRect(origin:.zero,size:rect.size))
-                    return
-                }
-            }
-            ctx.setFillColor(stroke.color.cgColor)
-            fillStroke(stroke,in:ctx)
-            return
-        }
-        if stroke.glow > 0,let (image,rect) = effectImage(stroke,clip:ctx.boundingBoxOfClipPath,
-            backingScale:max(1,abs(ctx.convertToDeviceSpace(CGSize(width:1,height:0)).width)),preview:preview) {
-            // Composite the mask and core once at the requested opacity.
-            // Keep the vector core sharp at Retina resolution.
-            ctx.setBlendMode(.normal)
-            let opacity = stroke.color.alphaComponent
-            let needsLayer = opacity < 1
-            if needsLayer {
-                ctx.setAlpha(opacity)
-                ctx.beginTransparencyLayer(auxiliaryInfo:nil)
-            }
-            ctx.saveGState()
-            ctx.translateBy(x:rect.minX,y:rect.maxY)
-            ctx.scaleBy(x:1,y:-1)
-            ctx.interpolationQuality = .high
-            ctx.draw(image,in:CGRect(origin:.zero,size:rect.size))
-            ctx.restoreGState()
-            ctx.setFillColor(stroke.color.withAlphaComponent(1).cgColor)
-            fillStroke(stroke,in:ctx)
-            if needsLayer { ctx.endTransparencyLayer() }
-        } else {
-            // Low-memory fallback retains the sharp stroke/eraser without
-            // allocating another blur surface.
-            ctx.setBlendMode(.normal)
-            ctx.setFillColor(stroke.color.cgColor)
-            fillStroke(stroke,in:ctx)
-        }
-    }
-
     private func tabletPressure(_ event: NSEvent) -> CGFloat? {
         guard event.type == .tabletPoint || event.subtype == .tabletPoint else { return nil }
         // Native tablets and MiniPen synthetic tablet-point mouse events.
@@ -791,304 +354,106 @@ final class InkView: NSView {
     private func lerp(_ a: CGPoint,_ b: CGPoint,_ t: CGFloat) -> CGPoint {
         CGPoint(x:a.x+(b.x-a.x)*t,y:a.y+(b.y-a.y)*t)
     }
-    private func radius(_ stroke: Stroke) -> CGFloat {
+    private func radius(_ stroke:MetalInkStroke) -> CGFloat {
         guard stroke.usesPressure else { return stroke.width/2 }
-        // An ink-like response: low pressure stays thin; fast movement is
-        // subtly lighter. Maximum pressure at low speed reaches brush size.
-        let p = max(0,min(1,stroke.pressure))
-        let exponent = 1.65-1.25*stroke.sensitivity
-        let velocity = stroke.tool == .inkBrush ? 0.67+0.33/(1+stroke.speed/850) : 1
-        let floor: CGFloat = stroke.tool == .inkBrush ? 0.025 : 0.12
-        return max(0.12,stroke.width*(floor+(1-floor)*pow(p,exponent))*velocity/2)
-    }
-    private func disk(_ path: CGMutablePath,_ p: CGPoint,_ r: CGFloat,ratio: CGFloat) {
-        InkNib.append(path,at:p,radius:r,ratio:ratio)
-    }
-    private func ribbon(_ path: CGMutablePath,_ a: CGPoint,_ b: CGPoint,_ r0: CGFloat,_ r1: CGFloat,ratio: CGFloat) {
-        let d = distance(a,b)
-        if d > 0.0001 {
-            let n = InkNib.support(nx:-(b.y-a.y)/d,ny:(b.x-a.x)/d,ratio:ratio)
-            path.move(to:CGPoint(x:a.x-n.x*r0,y:a.y-n.y*r0))
-            path.addLine(to:CGPoint(x:b.x-n.x*r1,y:b.y-n.y*r1))
-            path.addLine(to:CGPoint(x:b.x+n.x*r1,y:b.y+n.y*r1))
-            path.addLine(to:CGPoint(x:a.x+n.x*r0,y:a.y+n.y*r0))
-            path.closeSubpath()
-        }
-        disk(path,b,r1,ratio:ratio)
-    }
-    private func unit(_ a: CGPoint,_ b: CGPoint) -> CGPoint {
-        let d = distance(a,b)
-        return d > 0.001 ? CGPoint(x:(b.x-a.x)/d,y:(b.y-a.y)/d) : .zero
-    }
-    private func tangent(_ a: CGPoint,_ b: CGPoint,_ c: CGPoint) -> CGPoint {
-        let u = unit(a,b), v = unit(b,c)
-        if distance(a,b) < 0.001 { return v }
-        if distance(b,c) < 0.001 { return u }
-        return CGPoint(x:(u.x+v.x)/2,y:(u.y+v.y)/2)
-    }
-    // Distance-weighted Catmull–Rom-style cubic Hermite interpolation:
-    // neighbouring segments share tangent directions, even at irregular
-    // input intervals. Chord-sized handles avoid overshooting sharp turns.
-    private func segment(_ stroke: Stroke,_ i: Int, into path: CGMutablePath) {
-        let points = stroke.samples
-        let a = points[i], b = points[i+1]
-        disk(path,a.point,a.radius,ratio:stroke.nibRatio)
-        let d = distance(a.point,b.point)
-        if stroke.smoothing <= 0.001 || d < 0.001 {
-            ribbon(path,a.point,b.point,a.radius,b.radius,ratio:stroke.nibRatio)
-            return
-        }
-        let p0 = points[max(0,i-1)].point
-        let p3 = points[min(points.count-1,i+2)].point
-        let t0 = tangent(p0,a.point,b.point), t1 = tangent(a.point,b.point,p3)
-        let k = d/3
-        let c1 = CGPoint(x:a.point.x+t0.x*k,y:a.point.y+t0.y*k)
-        let c2 = CGPoint(x:b.point.x-t1.x*k,y:b.point.y-t1.y*k)
-        let length = distance(a.point,c1)+distance(c1,c2)+distance(c2,b.point)
-        // The old engine used samples up to 18 points apart, causing visible
-        // facets. Use fine spatial tessellation, finer still as curvature grows.
-        let curve = max(0,length-d)
-        // Thin, tilted nibs need finer sampling in bends. Straight
-        // segments keep the existing inexpensive tangent ribbon.
-        let nibWidth = min(a.radius,b.radius)*stroke.nibRatio*2
-        let spacing = curve > 0.01 ? max(0.65,min(2.5,nibWidth*0.65)) : 2.5
-        let steps = max(1,min(512,Int(ceil(max(length/spacing,sqrt(curve)*8,abs(b.radius-a.radius)/0.2)))))
-        var last = a.point, lastR = a.radius
-        for j in 1...steps {
-            let t = CGFloat(j)/CGFloat(steps), u = 1-t
-            let p = CGPoint(x:u*u*u*a.point.x+3*u*u*t*c1.x+3*u*t*t*c2.x+t*t*t*b.point.x,
-                            y:u*u*u*a.point.y+3*u*u*t*c1.y+3*u*t*t*c2.y+t*t*t*b.point.y)
-            let eased = t*t*(3-2*t)
-            let r = a.radius+(b.radius-a.radius)*eased
-            ribbon(path,last,p,lastR,r,ratio:stroke.nibRatio)
-            last = p; lastR = r
-        }
-    }
-    private func invalidate(_ rect: CGRect) {
-        guard !rect.isNull, !rect.isEmpty else { return }
-        let dirty = rect.insetBy(dx:-3,dy:-3).integral.intersection(bounds)
-        if !dirty.isNull && !dirty.isEmpty { setNeedsDisplay(dirty) }
-    }
-    // Only the two most recent segments remain provisional. Older geometry
-    // never needs to be rebuilt; the tail gives immediate visual feedback.
-    private func rebuildTail(_ stroke: Stroke, finished: Bool = false) {
-        var dirty = stroke.tailBounds
-        let count = stroke.samples.count
-        let stable = finished ? max(0,count-1) : max(0,count-3)
-        if stroke.committedCount < stable {
-            let added = CGMutablePath()
-            for i in stroke.committedCount..<stable { segment(stroke,i,into:added) }
-            let box = added.boundingBoxOfPath
-            stroke.committed.addPath(added)
-            stroke.committedBounds = stroke.committedBounds.union(box)
-            dirty = dirty.union(box)
-            stroke.committedCount = stable
-        }
-        let tail = CGMutablePath()
-        if count == 1, let first = stroke.samples.first {
-            disk(tail,first.point,first.radius,ratio:stroke.nibRatio)
-        } else if stroke.committedCount < count-1 {
-            for i in stroke.committedCount..<(count-1) { segment(stroke,i,into:tail) }
-        }
-        stroke.tail = tail
-        stroke.tailBounds = tail.isEmpty ? .null : tail.boundingBoxOfPath
-        let changed = dirty.union(stroke.tailBounds)
-        invalidate(changed.insetBy(dx:-stroke.glowPadding,dy:-stroke.glowPadding))
+        let p=max(0,min(1,stroke.pressure))
+        let velocity=0.67+0.33/(1+stroke.speed/850)
+        return max(0.12,stroke.width*(0.025+0.975*pow(p,0.4))*velocity/2)
     }
 
-    // Eraser input is a constant-width swept disk, not a pressure-sensitive
-    // Hermite pen. Join actual consecutive coordinates with round ends;
-    // no smoothing lag, no fine tessellation and no provisional tail.
-    private func appendEraser(_ stroke:Stroke,to point:CGPoint,first:Bool = false,finishing:Bool = false) {
-        let previous = stroke.raw
-        guard first || distance(previous,point) >= (finishing ? 0.001 : 0.15) else { return }
-        let radius = stroke.width/2
-        let batch: EraserBatch
-        if let last = stroke.eraserBatches.last,last.count < 24 {
-            batch = last
-        } else {
-            batch = EraserBatch()
-            stroke.eraserBatches.append(batch)
-        }
-        if first {
-            disk(batch.path,point,radius,ratio:1)
-        } else {
-            // Include the start disk so every batch is independently valid.
-            if batch.count == 0 { disk(batch.path,previous,radius,ratio:1) }
-            ribbon(batch.path,previous,point,radius,radius,ratio:1)
-        }
-        let start = first ? point : previous
-        let box = CGRect(x:min(start.x,point.x),y:min(start.y,point.y),
-                         width:abs(start.x-point.x),height:abs(start.y-point.y))
-            .insetBy(dx:-radius,dy:-radius)
-        batch.count += 1
-        batch.bounds = batch.bounds.union(box)
-        stroke.committedBounds = stroke.committedBounds.union(box)
-        stroke.raw = point
-        invalidate(box.insetBy(dx:-stroke.glowPadding,dy:-stroke.glowPadding))
-    }
-
-    override func mouseDown(with event: NSEvent) {
+    override func mouseDown(with event:NSEvent) {
         if (editingGeometry || (allowWindowDrag && event.modifierFlags.contains(.option))),
-           let window = window, let screen = window.screen {
-            optionGeometry = allowWindowDrag && event.modifierFlags.contains(.option)
-            geometryStart = (NSEvent.mouseLocation,window.frame,screen.frame,resizeEdges(at:convert(event.locationInWindow,from:nil)))
+           let window=window,let screen=window.screen {
+            optionGeometry=allowWindowDrag && event.modifierFlags.contains(.option)
+            geometryStart=(NSEvent.mouseLocation,window.frame,screen.frame,resizeEdges(at:convert(event.locationInWindow,from:nil)))
             window.makeFirstResponder(self)
-            needsDisplay = true
-            pointerEvent(event)
-            return
+            requestRender(); pointerEvent(event); return
         }
-        guard tool != .cursor else { return }
-        // Nothing to erase on a blank canvas; preserve reversible clear.
+        guard tool != .cursor,active == nil else { return }
         if tool == .eraser && strokes.isEmpty { return }
-        if cleared != nil { discardInkCache(); cleared = nil }
+        cleared=nil
         if window?.isKeyWindow != true { window?.makeKey() }
         if window?.firstResponder !== self { window?.makeFirstResponder(self) }
         pointerEvent(event)
-        let p = convert(event.locationInWindow,from:nil)
-        let strokeColor = tool == .eraser ? NSColor.black.withAlphaComponent(eraserOpacity) : ink
-        let stroke = Stroke(color:strokeColor,width:tool.nominalDiameter(thickness),
-                            tool:tool,smoothing:max(0,min(1,smoothing)),pressureAllowed:tool == .inkBrush && pressureEnabled,
-                            glow:tool == .eraser ? eraserSoftness : max(0,min(1,glowIntensity)),bend:nibBend)
-        if stroke.pressureAllowed, let pressure = tabletPressure(event) {
-            stroke.usesPressure = true; stroke.pressure = pressure
+        let point=convert(event.locationInWindow,from:nil)
+        let color=tool == .eraser ? NSColor.black.withAlphaComponent(eraserOpacity) : ink
+        let stroke=MetalInkStroke(color:color,tool:tool,width:thickness,bend:nibBend,
+            effect:tool == .eraser ? eraserSoftness : glowIntensity,pressureAllowed:tool == .inkBrush && pressureEnabled)
+        if stroke.pressureAllowed,let pressure=tabletPressure(event) {
+            stroke.usesPressure=true; stroke.pressure=pressure
         }
-        stroke.raw = p; stroke.timestamp = event.timestamp
-        active = stroke
-        onHistoryChange?()
-        if stroke.tool == .eraser {
-            appendEraser(stroke,to:p,first:true)
-        } else {
-            stroke.samples.append(Sample(point:p,radius:radius(stroke)))
-            rebuildTail(stroke)
-        }
+        stroke.raw=point; stroke.point=point; stroke.timestamp=event.timestamp
+        stroke.lastRadius=radius(stroke)
+        stroke.add(from:point,radius:stroke.lastRadius,to:point,radius:stroke.lastRadius)
+        active=stroke
+        onHistoryChange?(); requestRender()
     }
-    private func append(_ event: NSEvent,to stroke: Stroke,finishing: Bool) {
-        let raw = convert(event.locationInWindow,from:nil)
-        if stroke.tool == .eraser {
-            appendEraser(stroke,to:raw,finishing:finishing)
-            return
-        }
-        let previous = stroke.samples[stroke.samples.count-1].point
-        let dt = max(1.0/240,min(0.05,event.timestamp-stroke.timestamp))
-        let instantSpeed = min(6000,distance(stroke.raw,raw)/CGFloat(dt))
-        let speedWeight = CGFloat(1-exp(-dt/0.028))
-        stroke.speed += (instantSpeed-stroke.speed)*speedWeight
-        if stroke.pressureAllowed,!finishing,let p = tabletPressure(event) {
-            if !stroke.usesPressure {
-                stroke.usesPressure = true; stroke.pressure = p
-                // Some drivers report tablet pressure only on the first drag.
-                if stroke.committedCount == 0 {
-                    for i in stroke.samples.indices { stroke.samples[i].radius = radius(stroke) }
-                }
-            } else {
-                let weight = CGFloat(1-exp(-dt/0.018))
-                stroke.pressure += (p-stroke.pressure)*weight
+    private func append(_ event:NSEvent,to stroke:MetalInkStroke,finishing:Bool) {
+        let raw=convert(event.locationInWindow,from:nil)
+        let old=stroke.point
+        var next=raw
+        if stroke.tool == .inkBrush {
+            let dt=max(1.0/240,min(0.05,event.timestamp-stroke.timestamp))
+            let speed=min(6000,distance(stroke.raw,raw)/CGFloat(dt))
+            stroke.speed+=(speed-stroke.speed)*CGFloat(1-exp(-dt/0.028))
+            if stroke.pressureAllowed,!finishing,let pressure=tabletPressure(event) {
+                if !stroke.usesPressure { stroke.usesPressure=true; stroke.pressure=pressure }
+                else { stroke.pressure+=(pressure-stroke.pressure)*CGFloat(1-exp(-dt/0.018)) }
             }
+            // Short time-based filter, with less lag at higher movement speed.
+            let tau=0.014+0.012/(1+Double(stroke.speed)/600)
+            let weight=finishing ? CGFloat(1) : CGFloat(1-exp(-dt/tau))
+            next=lerp(old,raw,weight)
         }
-        let amount = Double(stroke.smoothing)
-        let tau = 0.006+0.028*amount*amount+0.014*Double(stroke.trail)
-        let alpha: CGFloat = amount <= 0.001 || finishing ? 1 : CGFloat(1-exp(-dt/tau))
-        let p = lerp(previous,raw,alpha)
-        let r = radius(stroke)
-        if distance(previous,p) > 0.08 || abs(stroke.samples[stroke.samples.count-1].radius-r) > 0.05 {
-            stroke.samples.append(Sample(point:p,radius:r))
-        } else if finishing && distance(previous,raw) > 0.0001 {
-            stroke.samples.append(Sample(point:raw,radius:r))
-        }
-        stroke.raw = raw; stroke.timestamp = event.timestamp
-        if finishing,stroke.tool == .inkBrush,stroke.usesPressure,stroke.samples.count > 1 {
-            // Taper only the uncommitted end, over a short physical distance.
-            // Avoid retroactively changing the body of the stroke.
-            let end = stroke.samples.count-1
-            let taperLength = max(3,min(32,stroke.width*(0.8+stroke.trail*1.6)))
-            var remaining: CGFloat = 0
-            let first = min(end,stroke.committedCount+1)
-            for i in stride(from:end,through:first,by:-1) {
-                if i < end { remaining += distance(stroke.samples[i].point,stroke.samples[i+1].point) }
-                let t = min(1,remaining/taperLength)
-                stroke.samples[i].radius *= 0.24+0.76*t*t*(3-2*t)
-            }
-        }
-        rebuildTail(stroke,finished:finishing)
+        var r=radius(stroke)
+        if finishing && stroke.usesPressure && distance(old,next)>0.1 { r=max(0.12,r*0.32) }
+        stroke.raw=raw; stroke.timestamp=event.timestamp
+        guard distance(old,next)>0.08 || abs(stroke.lastRadius-r)>0.04 else { return }
+        stroke.add(from:old,radius:stroke.lastRadius,to:next,radius:r)
+        stroke.point=next; stroke.lastRadius=r
+        requestRender()
     }
-    override func mouseDragged(with event: NSEvent) {
-        if let geometry = geometryStart {
+    override func mouseDragged(with event:NSEvent) {
+        if let geometry=geometryStart {
             changeGeometry(keepingAspect:event.modifierFlags.contains(.shift))
-            if geometry.edges == 0 { NSCursor.closedHand.set() }
-            else { pointerEvent(event) }
+            if geometry.edges==0 { NSCursor.closedHand.set() } else { pointerEvent(event) }
             return
         }
-        guard let stroke = active else { return }
-        pointerEvent(event)
-        append(event,to:stroke,finishing:false)
+        guard let active=active else { return }
+        append(event,to:active,finishing:false)
     }
-    override func mouseUp(with event: NSEvent) {
+    override func mouseUp(with event:NSEvent) {
         if geometryStart != nil {
             changeGeometry(keepingAspect:event.modifierFlags.contains(.shift))
-            geometryStart = nil
-            optionGeometry = allowWindowDrag && event.modifierFlags.contains(.option)
-            needsDisplay = true
-            window?.invalidateCursorRects(for:self)
-            updateCursorUnderPointer()
-            onGeometryEnd?()
-            return
+            geometryStart=nil
+            optionGeometry=allowWindowDrag && event.modifierFlags.contains(.option)
+            requestRender(); window?.invalidateCursorRects(for:self); updateCursorUnderPointer()
+            onGeometryEnd?(); return
         }
-        guard let stroke = active else { return }
-        pointerEvent(event)
+        guard let stroke=active else { return }
         append(event,to:stroke,finishing:true)
-        // Completed paths are retained for undo, not the input samples.
-        if !stroke.tail.isEmpty {
-            stroke.committed.addPath(stroke.tail)
-            stroke.committedBounds = stroke.committedBounds.union(stroke.tailBounds)
-            stroke.tail = CGMutablePath(); stroke.tailBounds = .null
-        }
-        stroke.samples.removeAll(keepingCapacity:false)
-        // Refresh the complete halo once when the live approximation ends.
-        if stroke.tool == .inkBrush && stroke.glow > 0 && stroke.farBlur >= 24 { invalidate(stroke.bounds) }
-        strokes.append(stroke); active = nil
-        if !undone.isEmpty {
-            undone.removeAll()
-            discardRedoPatches()
-        }
-        onHistoryChange?()
+        strokes.append(stroke); active=nil
+        undone.removeAll(keepingCapacity:true)
+        onHistoryChange?(); requestRender()
     }
     func undoStroke() {
         guard active == nil else { return }
         if canRestoreClear { clear(); return }
-        if let s = strokes.popLast() {
-            undone.append(s)
-            undoCachedStroke(s)
-            invalidate(s.bounds)
-            onHistoryChange?()
-        }
+        if let stroke=strokes.popLast() { undone.append(stroke); onHistoryChange?(); requestRender() }
     }
     func redoStroke() {
-        guard active == nil else { return }
-        if let s = undone.popLast() {
-            strokes.append(s)
-            redoCachedStroke(s)
-            invalidate(s.bounds)
-            onHistoryChange?()
-        }
+        guard active == nil,let stroke=undone.popLast() else { return }
+        strokes.append(stroke); onHistoryChange?(); requestRender()
     }
     func clear() {
         guard active == nil else { return }
-        if let previous = cleared {
-            strokes = previous.strokes
-            undone = previous.undone
-            cleared = nil
+        if let saved=cleared {
+            strokes=saved.strokes; undone=saved.undone; cleared=nil
         } else {
             guard !strokes.isEmpty else { return }
-            // Arrays share their existing stroke references; no image copy.
-            cleared = (strokes:strokes,undone:undone)
-            strokes.removeAll()
-            undone.removeAll()
+            cleared=(strokes,undone); strokes.removeAll(); undone.removeAll()
         }
-        // The cache belongs to the saved strokes during a reversible
-        // clear. Restoring them does not require rendering the history.
-        needsDisplay = true
-        onHistoryChange?()
+        onHistoryChange?(); requestRender()
     }
 }
 
