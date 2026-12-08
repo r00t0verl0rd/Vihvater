@@ -20,10 +20,10 @@
 git clone https://github.com/r00t0verl0rd/Vihvater.git
 cd Vihvater
 bash build.sh
-open dist/Vihvater.dmg
+open Vihvater.app
 ```
 
-Скрипт собирает universal binary (arm64 + x86_64), создаёт иконку, ad-hoc подписывает приложение и проверяет DMG. Перетащите приложение в Applications. Полноценная Developer ID подпись и нотариализация пока отсутствуют.
+Скрипт собирает universal binary (arm64 + x86_64), создаёт иконку и ad-hoc подписывает приложение. В корне проекта появляются `Vihvater.app` и `Vihvater.dmg`. Запускайте `.app` напрямую, без монтирования образа. Для быстрой сборки только приложения без DMG: `bash build.sh --app-only`. Перед пересборкой закройте Vihvater. Старые файлы в `dist/` автоматически не удаляются. Полноценная Developer ID подпись и нотариализация пока отсутствуют.
 
 GitHub Actions: https://github.com/r00t0verl0rd/Vihvater/actions
 

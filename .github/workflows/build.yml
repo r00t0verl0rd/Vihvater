@@ -15,11 +15,11 @@ jobs:
         run: bash build.sh
       - name: Verify executable architectures and signature
         run: |
-          lipo -verify_arch arm64 x86_64 dist/Vihvater.app/Contents/MacOS/Vihvater
-          codesign --verify --strict --verbose=2 dist/Vihvater.app
-          hdiutil verify dist/Vihvater.dmg
+          xcrun lipo Vihvater.app/Contents/MacOS/Vihvater -verify_arch arm64 x86_64
+          codesign --verify --strict --verbose=2 Vihvater.app
+          hdiutil verify Vihvater.dmg
       - uses: actions/upload-artifact@v4
         with:
           name: Vihvater-universal-dmg
-          path: dist/Vihvater.dmg
+          path: Vihvater.dmg
           if-no-files-found: error
