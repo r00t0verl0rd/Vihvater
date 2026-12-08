@@ -1,7 +1,14 @@
 import AppKit
 import CoreGraphics
 
-enum DrawingTool: Int { case inkBrush, marker, eraser, cursor }
+enum DrawingTool: Int {
+    case inkBrush, marker, eraser, cursor
+
+    // A single width calculation for the rendered stroke, cursor and readout.
+    func nominalDiameter(_ thickness: CGFloat) -> CGFloat {
+        thickness * (self == .marker || self == .eraser ? 4 : 1)
+    }
+}
 
 final class InkView: NSView {
     private struct Sample {
@@ -92,35 +99,68 @@ final class InkView: NSView {
     private func drawingCursor() -> NSCursor {
         if tool == .cursor { return .arrow }
         if let cachedCursor = cachedCursor { return cachedCursor }
-        // The circle represents the nominal brush diameter, in logical points.
-        // Keep a minimum visible crosshair for very thin lines.
-        let diameter = max(3,min(96,thickness*(tool == .inkBrush ? 1 : 4)))
-        let side = ceil(max(24,diameter+10))
-        let center = CGPoint(x:side/2,y:side/2)
+
         let selectedTool = tool
-        let image = NSImage(size:CGSize(width:side,height:side),flipped:false) { _ in
-            let circle = NSBezierPath(ovalIn:CGRect(x:center.x-diameter/2,y:center.y-diameter/2,width:diameter,height:diameter))
-            NSColor.black.setStroke(); circle.lineWidth = 2.5; circle.stroke()
-            NSColor.white.setStroke(); circle.lineWidth = 1; circle.stroke()
-            let detail = NSBezierPath()
-            if selectedTool == .eraser {
-                let d = min(5,diameter*0.3)
-                detail.move(to:CGPoint(x:center.x-d,y:center.y-d))
-                detail.line(to:CGPoint(x:center.x+d,y:center.y+d))
-                detail.move(to:CGPoint(x:center.x-d,y:center.y+d))
-                detail.line(to:CGPoint(x:center.x+d,y:center.y-d))
-            } else if selectedTool == .marker {
-                let d = min(5,diameter*0.35)
-                detail.move(to:CGPoint(x:center.x-d,y:center.y))
-                detail.line(to:CGPoint(x:center.x+d,y:center.y))
-            } else {
-                detail.move(to:CGPoint(x:center.x-3,y:center.y))
-                detail.line(to:CGPoint(x:center.x+3,y:center.y))
-                detail.move(to:CGPoint(x:center.x,y:center.y-3))
-                detail.line(to:CGPoint(x:center.x,y:center.y+3))
+        let diameter = selectedTool.nominalDiameter(thickness)
+        let radius = diameter/2
+        let erasing = selectedTool == .eraser
+        let side = ceil(diameter + (erasing ? 8 : 32))
+        // AppKit cursor hot spots are measured from the top left. Draw in
+        // flipped coordinates so the ring center and contact point agree.
+        let center = CGPoint(x:radius+4,y:radius+(erasing ? 4 : 28))
+        let image = NSImage(size:CGSize(width:side,height:side),flipped:true) { _ in
+            func outline(_ path: NSBezierPath, fill: NSColor? = nil, width: CGFloat = 1) {
+                if let fill = fill { fill.setFill(); path.fill() }
+                path.lineJoinStyle = .round; path.lineCapStyle = .round
+                NSColor.black.setStroke(); path.lineWidth = width+2; path.stroke()
+                NSColor.white.setStroke(); path.lineWidth = width; path.stroke()
             }
-            NSColor.black.setStroke(); detail.lineWidth = 3; detail.stroke()
-            NSColor.white.setStroke(); detail.lineWidth = 1; detail.stroke()
+            // Exact nominal diameter in points; nothing is filled inside the
+            // ring. At low pen pressure the actual ink can be narrower.
+            let circle = NSBezierPath(ovalIn:CGRect(x:center.x-radius,y:center.y-radius,
+                                                    width:diameter,height:diameter))
+            outline(circle,width:0.9)
+            guard !erasing else { return true }
+
+            // Place the small tool silhouette above/right of the ring so it
+            // never covers the actual contact point or the newly drawn ink.
+            let origin = CGPoint(x:center.x+radius+2,y:center.y-radius-23)
+            func point(_ x: CGFloat,_ y: CGFloat) -> CGPoint {
+                CGPoint(x:origin.x+x,y:origin.y+y)
+            }
+            func polygon(_ points: [(CGFloat,CGFloat)]) -> NSBezierPath {
+                let path = NSBezierPath()
+                if let first = points.first {
+                    path.move(to:point(first.0,first.1))
+                    for p in points.dropFirst() { path.line(to:point(p.0,p.1)) }
+                    path.close()
+                }
+                return path
+            }
+            let dark = NSColor(white:0.18,alpha:1)
+            let light = NSColor(white:0.94,alpha:1)
+            if selectedTool == .inkBrush {
+                // Slanted handle, ferrule, and tapered curved bristles.
+                let handle = polygon([(9,9),(18,0.8),(21,3.8),(12,13)])
+                outline(handle,fill:dark,width:0.9)
+                let ferrule = polygon([(7.2,10.5),(10.2,8),(14.2,12),(11.6,15)])
+                outline(ferrule,fill:light,width:0.9)
+                let bristles = NSBezierPath()
+                bristles.move(to:point(7.5,12))
+                bristles.curve(to:point(1,21.5),controlPoint1:point(3,12.5),controlPoint2:point(4,17.5))
+                bristles.curve(to:point(11.5,15),controlPoint1:point(6.5,22),controlPoint2:point(12,19))
+                bristles.close()
+                outline(bristles,fill:dark,width:0.9)
+            } else {
+                // The highlighter is a diagonal bar with a broad chisel nib.
+                let body = polygon([(4,13),(16,1),(22,7),(10,19)])
+                outline(body,fill:dark,width:0.9)
+                let nib = polygon([(4,13),(10,19),(5.5,22),(1,17.5)])
+                outline(nib,fill:light,width:0.9)
+                let stripe = NSBezierPath()
+                stripe.move(to:point(8.5,10)); stripe.line(to:point(14.5,16))
+                outline(stripe,width:0.75)
+            }
             return true
         }
         let cursor = NSCursor(image:image,hotSpot:center)
@@ -337,7 +377,7 @@ final class InkView: NSView {
         window?.makeFirstResponder(self)
         let p = convert(event.locationInWindow,from:nil)
         let color = tool == .marker ? ink.withAlphaComponent(ink.alphaComponent*0.35) : ink
-        let stroke = Stroke(color:color,width:thickness*(tool == .marker || tool == .eraser ? 4 : 1),
+        let stroke = Stroke(color:color,width:tool.nominalDiameter(thickness),
                             tool:tool,smoothing:max(0,min(1,smoothing)),pressureAllowed:tool == .inkBrush && pressureEnabled)
         stroke.sensitivity = pressureSensitivity; stroke.trail = brushTrail
         if stroke.pressureAllowed, let pressure = tabletPressure(event) {

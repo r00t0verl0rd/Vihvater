@@ -635,7 +635,8 @@ final class App: NSObject, NSApplicationDelegate, NSWindowDelegate, NSPopoverDel
         let primary = row([tools,strip,field,preview])
         let actions = row([undoButton,redoButton,clearButton,config,record])
         let width = slider(Double(thickness),1,24,#selector(widthChanged(_:)),"Толщина",72)
-        let widthValue = label(String(format:"%.0f пт",Double(thickness))); widthValue.widthAnchor.constraint(equalToConstant:37).isActive = true; brushLabel = widthValue
+        let widthValue = label(strokeWidthText()); widthValue.widthAnchor.constraint(equalToConstant:59).isActive = true; brushLabel = widthValue
+        widthValue.toolTip = "Диаметр штриха в пунктах; для чернил с нажимом — максимальный"
         let smooth = slider(Double(smoothing)*100,0,100,#selector(smoothChanged(_:)),"Сглаживание",72)
         let smoothValue = label(String(format:"%.0f%%",Double(smoothing)*100)); smoothValue.widthAnchor.constraint(equalToConstant:32).isActive = true; smoothLabel = smoothValue
         let pressure = NSButton(checkboxWithTitle:"Нажим",target:self,action:#selector(pressureChanged(_:)))
@@ -714,6 +715,7 @@ final class App: NSObject, NSApplicationDelegate, NSWindowDelegate, NSPopoverDel
         if resizeMode { finishResize() }
         currentTool = tool; ink?.tool = tool
         toolControl?.selectedSegment = tool.rawValue
+        brushLabel?.stringValue = strokeWidthText()
         canvas?.ignoresMouseEvents = !isBoard && tool == .cursor
         if !isBoard && tool != .cursor { canvas?.orderFrontRegardless() }
     }
@@ -725,7 +727,16 @@ final class App: NSObject, NSApplicationDelegate, NSWindowDelegate, NSPopoverDel
         ink?.pressureEnabled = pressureEnabled
         defaults.set(pressureEnabled, forKey: "pressureEnabled")
     }
-    @objc func widthChanged(_ sender: NSSlider) { thickness = CGFloat(sender.doubleValue); ink?.thickness = thickness; defaults.set(sender.doubleValue,forKey:"thickness"); brushLabel?.stringValue = String(format:"%.0f пт",sender.doubleValue) }
+    private func strokeWidthText() -> String {
+        guard currentTool != .cursor else { return "—" }
+        let diameter = Double(currentTool.nominalDiameter(thickness))
+        return String(format:"%.1f пт",diameter)
+    }
+    @objc func widthChanged(_ sender: NSSlider) {
+        thickness = CGFloat(sender.doubleValue); ink?.thickness = thickness
+        defaults.set(sender.doubleValue,forKey:"thickness")
+        brushLabel?.stringValue = strokeWidthText()
+    }
     @objc func smoothChanged(_ sender: NSSlider) { smoothing = CGFloat(sender.doubleValue/100); ink?.smoothing = smoothing; defaults.set(sender.doubleValue/100,forKey:"smoothing"); smoothLabel?.stringValue = String(format:"%.0f%%",sender.doubleValue) }
     @objc func undo() { ink?.undoStroke() }
     @objc func redo() { ink?.redoStroke() }
