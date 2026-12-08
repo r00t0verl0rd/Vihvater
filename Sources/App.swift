@@ -54,7 +54,6 @@ final class App: NSObject, NSApplicationDelegate, NSWindowDelegate, NSPopoverDel
     private var overlayInk = NSColor.systemBlue
     private var toolControl: NSSegmentedControl?
     private var paperButton: PaletteTargetButton?
-    private var paletteLabel: NSTextField?
     private var editingPaper = false
     private var resizeButton: NSButton?
     private var resizeMode = false
@@ -478,9 +477,11 @@ final class App: NSObject, NSApplicationDelegate, NSWindowDelegate, NSPopoverDel
                 let slider=NSSlider(value:0,minValue:spec.1,maxValue:spec.2,target:self,action:#selector(penSettingChanged(_:)))
                 slider.tag=index; slider.isContinuous=true; slider.toolTip=spec.3
                 slider.widthAnchor.constraint(equalToConstant:246).isActive=true
-                header.widthAnchor.constraint(equalTo:slider.widthAnchor).isActive=true
                 let cell=NSStackView(views:[header,slider])
                 cell.orientation = .vertical; cell.alignment = .leading; cell.spacing=3
+                // Activate cross-view constraints only after both views
+                // have a common ancestor. Otherwise AppKit throws.
+                header.widthAnchor.constraint(equalTo:slider.widthAnchor).isActive=true
                 stack.addArrangedSubview(cell)
                 penSliders.append(slider); penValues.append(value)
             }
@@ -582,7 +583,7 @@ final class App: NSObject, NSApplicationDelegate, NSWindowDelegate, NSPopoverDel
         regionBorder?.orderOut(nil); regionBorder = nil; regionBorderView = nil
         canvas?.orderOut(nil); canvas = nil
         toolbar?.orderOut(nil); toolbar = nil
-        toolControl = nil; paperButton = nil; paletteLabel = nil; editingPaper = false; recordButton = nil; pressureToggle = nil; settingsButton = nil; openButton = nil; penButton=nil
+        toolControl = nil; paperButton = nil; editingPaper = false; recordButton = nil; pressureToggle = nil; settingsButton = nil; openButton = nil; penButton=nil
         clearCanvasButton = nil; closeCanvasButton = nil
         ink = nil; region = nil
         resizeButton = nil; brushLabel = nil; brushWidthSlider = nil
@@ -780,8 +781,6 @@ final class App: NSObject, NSApplicationDelegate, NSWindowDelegate, NSPopoverDel
         colorField?.brightness = position.brightness
         colorPreview?.color = paletteColor
         colorPreview?.toolTip = editingPaper ? "Текущий цвет фона" : "Текущий цвет чернил"
-        paletteLabel?.stringValue = editingPaper ? "Фон" : "Цвет"
-        paletteLabel?.textColor = editingPaper ? .controlAccentColor : .secondaryLabelColor
         paperButton?.color = boardPaper
         paperButton?.state = editingPaper ? .on : .off
         paperButton?.needsDisplay = true
@@ -1018,13 +1017,13 @@ final class App: NSObject, NSApplicationDelegate, NSWindowDelegate, NSPopoverDel
         }
         tools.selectedSegment = currentTool.rawValue; toolControl = tools
         let strip = HueStrip(frame:.zero); hueStrip = strip
-        strip.widthAnchor.constraint(equalToConstant:72).isActive = true
+        strip.widthAnchor.constraint(equalToConstant:92).isActive = true
         strip.heightAnchor.constraint(equalToConstant:ToolbarStyle.height).isActive = true
         strip.toolTip = "Оттенок"; strip.onColor = { [weak self,weak strip] _ in
             if let hue = strip?.hue { self?.selectHue(hue) }
         }
         let field = InkColorField(frame:.zero); colorField = field
-        field.widthAnchor.constraint(equalToConstant:66).isActive = true
+        field.widthAnchor.constraint(equalToConstant:86).isActive = true
         field.heightAnchor.constraint(equalToConstant:ToolbarStyle.height).isActive = true
         field.toolTip = "Насыщенность / яркость"
         field.onChange = { [weak self] sat,val in
@@ -1091,9 +1090,7 @@ final class App: NSObject, NSApplicationDelegate, NSWindowDelegate, NSPopoverDel
             action.setContentCompressionResistancePriority(.required,for:.horizontal)
         }
         recordButton = record
-        let palette = group("Цвет",[strip,field,preview])
-        paletteLabel = palette.arrangedSubviews.first as? NSTextField
-        paletteLabel?.widthAnchor.constraint(equalToConstant:34).isActive = true
+        let palette = group("",[strip,field,preview])
         preview.onSelectInk = { [weak self] in self?.setPaletteTarget(paper:false) }
         let width = slider(Double(thickness),Double(DrawingTool.minimumDiameter),Double(currentTool.maximumDiameter),
                            #selector(widthChanged(_:)),"Размер · [ уменьшить / ] увеличить",sliderWidth)
