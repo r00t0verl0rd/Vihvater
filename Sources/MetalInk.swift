@@ -12,6 +12,27 @@ struct MetalInkSegment {
         b = SIMD4(Float(q.x),Float(q.y),Float(s),0)
     }
 }
+// Values are snapshotted at mouseDown, so changing a control never
+// changes a completed stroke or its undo/redo geometry.
+struct CalligraphySettings {
+    var angle:CGFloat = -45
+    var sensitivity:CGFloat = 1
+    var minimumWidth:CGFloat = 0.025
+    var taper:CGFloat = 0.76
+    static let standard=CalligraphySettings()
+    func pressureRadius(width:CGFloat,pressure:CGFloat,speed:CGFloat)->CGFloat {
+        let p=max(0,min(1,pressure))
+        let exponent=1.65-1.25*max(0,min(1,sensitivity))
+        let floor=max(0,min(0.5,minimumWidth))
+        let velocity=0.67+0.33/(1+max(0,speed)/850)
+        return max(0.12,width*(floor+(1-floor)*pow(p,exponent))*velocity/2)
+    }
+    func taperFactor(_ distanceFraction:CGFloat)->CGFloat {
+        let t=max(0,min(1,distanceFraction))
+        let amount=max(0,min(1,taper))
+        return 1-amount+amount*t*t*(3-2*t)
+    }
+}
 struct MetalInkSample {
     var point:CGPoint
     var radius:CGFloat
@@ -23,6 +44,8 @@ final class MetalInkStroke {
     let ratio: CGFloat
     let effect: CGFloat
     let pressureAllowed: Bool
+    let calligraphy:CalligraphySettings
+    let orientation:SIMD2<Float>
     private(set) var stable:[MetalInkSegment]=[]
     private(set) var tail:[MetalInkSegment]=[]
     var samples:[MetalInkSample]=[]
@@ -52,10 +75,14 @@ final class MetalInkStroke {
         SIMD4(Float(min(1,power*(tool == .eraser ? 1 : 1.1))),
               tool == .eraser ? 0 : Float(min(1,power*1.25)),0,0)
     }
-    init(color:NSColor,tool:DrawingTool,width:CGFloat,bend:CGFloat,effect:CGFloat,pressureAllowed:Bool) {
+    init(color:NSColor,tool:DrawingTool,width:CGFloat,bend:CGFloat,effect:CGFloat,pressureAllowed:Bool,
+         calligraphy:CalligraphySettings = .standard) {
         self.color=MetalInkRenderer.rgba(color)
         self.tool=tool; self.width=width
         self.ratio=tool == .eraser ? 1 : 1-0.78*max(0,min(1,bend))
+        self.calligraphy=calligraphy
+        let radians=Double(calligraphy.angle)*Double.pi/180
+        self.orientation=SIMD2(Float(cos(radians)),Float(sin(radians)))
         let amount=max(0,min(1,effect))
         self.effect=amount
         let strength=pow(amount,0.9)
@@ -91,6 +118,19 @@ final class MetalInkStroke {
         if distance(b,c) < 0.001 { return u }
         return CGPoint(x:(u.x+v.x)/2,y:(u.y+v.y)/2)
     }
+    // Shape-preserving radius slopes (weighted harmonic mean).
+    // Equal adjacent slopes give a continuous thickness derivative;
+    // a local maximum/minimum has zero slope, avoiding overshoot.
+    private func radiusSlope(at index:Int)->CGFloat {
+        guard index>0,index<samples.count-1 else { return 0 }
+        let a=samples[index-1],b=samples[index],c=samples[index+1]
+        let h0=distance(a.point,b.point),h1=distance(b.point,c.point)
+        guard h0>0.001,h1>0.001 else { return 0 }
+        let d0=(b.radius-a.radius)/h0,d1=(c.radius-b.radius)/h1
+        guard d0*d1>0 else { return 0 }
+        let w0=2*h1+h0,w1=h1+2*h0
+        return (w0+w1)/(w0/d0+w1/d1)
+    }
     // Distance-weighted Catmull–Rom-style cubic Hermite interpolation:
     // neighbouring segments share tangent directions, even at irregular
     // input intervals. Chord-sized handles avoid overshooting sharp turns.
@@ -117,13 +157,18 @@ final class MetalInkStroke {
         let nibWidth = min(a.radius,b.radius)*ratio*2
         let spacing = curve > 0.01 ? max(0.65,min(2.5,nibWidth*0.65)) : 2.5
         let steps = max(1,min(512,Int(ceil(max(length/spacing,sqrt(curve)*8,abs(b.radius-a.radius)/0.2)))))
+        let m0=radiusSlope(at:i)*d,m1=radiusSlope(at:i+1)*d
         var last = a.point, lastR = a.radius
         for j in 1...steps {
             let t = CGFloat(j)/CGFloat(steps), u = 1-t
             let p = CGPoint(x:u*u*u*a.point.x+3*u*u*t*c1.x+3*u*t*t*c2.x+t*t*t*b.point.x,
                             y:u*u*u*a.point.y+3*u*u*t*c1.y+3*u*t*t*c2.y+t*t*t*b.point.y)
-            let eased = t*t*(3-2*t)
-            let r = a.radius+(b.radius-a.radius)*eased
+            let t2=t*t,t3=t2*t
+            let eased=t2*(3-2*t)
+            let slope0=(t3-2*t2+t)*m0
+            let slope1=(t3-t2)*m1
+            let interpolated=a.radius+(b.radius-a.radius)*eased+slope0+slope1
+            let r=max(min(a.radius,b.radius),min(max(a.radius,b.radius),interpolated))
             output.append(MetalInkSegment(last,lastR,p,r))
             last = p; lastR = r
         }
@@ -156,7 +201,10 @@ final class MetalInkStroke {
 
 @MainActor
 final class MetalInkRenderer {
-    private struct StampUniforms { var surface:SIMD4<Float> }
+    private struct StampUniforms {
+        var surface:SIMD4<Float>
+        var orientation:SIMD4<Float>
+    }
     private struct BlurUniforms {
         var rect:SIMD4<UInt32>
         var weights:SIMD4<Float>
@@ -351,7 +399,8 @@ final class MetalInkRenderer {
         guard start<segments.count,
               let encoder=command.makeRenderCommandEncoder(descriptor:pass(target,clear:false)) else { return }
         encoder.setRenderPipelineState(gpu.coreStamp)
-        var u=StampUniforms(surface:SIMD4(Float(target.width),Float(target.height),Float(scale),Float(stroke.ratio)))
+        var u=StampUniforms(surface:SIMD4(Float(target.width),Float(target.height),Float(scale),Float(stroke.ratio)),
+            orientation:SIMD4(stroke.orientation.x,stroke.orientation.y,0,0))
         encoder.setVertexBytes(&u,length:MemoryLayout<StampUniforms>.stride,index:1)
         encoder.setFragmentBytes(&u,length:MemoryLayout<StampUniforms>.stride,index:1)
         let stride=MemoryLayout<MetalInkSegment>.stride
@@ -604,6 +653,15 @@ final class MetalInkRenderer {
                   "committed segments must not move")
         let last=curve.stable.last?.b
         try check(last?.x==195 && last?.y==105 && last?.z==1,"endpoint and pressure")
+        let standard=CalligraphySettings.standard
+        var soft=standard; soft.sensitivity=0
+        try check(standard.pressureRadius(width:20,pressure:0.25,speed:0)>
+                  soft.pressureRadius(width:20,pressure:0.25,speed:0),"pressure sensitivity")
+        var untapered=standard; untapered.taper=0
+        try check(abs(standard.taperFactor(0)-0.24)<0.00001 && untapered.taperFactor(0)==1,"adjustable taper")
+        var upright=standard; upright.angle=90
+        let tilted=MetalInkStroke(color:.white,tool:.inkBrush,width:12,bend:1,effect:0,pressureAllowed:true,calligraphy:upright)
+        try check(abs(tilted.orientation.x)<0.00001 && abs(tilted.orientation.y-1)<0.00001,"nib orientation")
         let g=Gaussian(near:5,far:16,scale:1)
         let near=g.weights.x+2*g.taps.reduce(Float(0)) { $0+$1.y }
         let far=g.weights.y+2*g.taps.reduce(Float(0)) { $0+$1.w }

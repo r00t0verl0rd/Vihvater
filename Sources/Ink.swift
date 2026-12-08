@@ -146,6 +146,9 @@ final class InkView: NSView {
     var nibBend: CGFloat = 0 { didSet {
         if oldValue != nibBend && tool == .inkBrush { refreshDrawingCursor() }
     } }
+    var calligraphy=CalligraphySettings.standard { didSet {
+        if oldValue.angle != calligraphy.angle && tool == .inkBrush { refreshDrawingCursor() }
+    } }
     var eraserOpacity: CGFloat = 1
     var eraserSoftness: CGFloat = 0
     func configureTool(_ selected: DrawingTool,diameter: CGFloat) {
@@ -284,6 +287,7 @@ final class InkView: NSView {
         let radius = diameter/2
         let erasing = selectedTool == .eraser
         let ratio = erasing ? CGFloat(1) : 1-0.78*max(0,min(1,nibBend))
+        let angle=erasing ? CGFloat(0) : calligraphy.angle
         let side = ceil(diameter + (erasing ? 8 : 28))
         // Flipped drawing coordinates and top-left hot spot share an origin.
         let center = CGPoint(x:radius+4,y:radius+(erasing ? 4 : 24))
@@ -299,7 +303,7 @@ final class InkView: NSView {
             // AppKit cursor artwork only; canvas pixels are never drawn here.
             let nib = NSBezierPath(ovalIn:CGRect(x:-radius,y:-radius*ratio,width:diameter,height:diameter*ratio))
             let transform = AffineTransform(translationByX:center.x,byY:center.y)
-            var rotation = AffineTransform(rotationByDegrees:-45)
+            var rotation = AffineTransform(rotationByDegrees:angle)
             rotation.append(transform)
             nib.transform(using:rotation)
             outline(nib,width:0.9)
@@ -404,9 +408,7 @@ final class InkView: NSView {
     }
     private func radius(_ stroke:MetalInkStroke) -> CGFloat {
         guard stroke.usesPressure else { return stroke.width/2 }
-        let p=max(0,min(1,stroke.pressure))
-        let velocity=0.67+0.33/(1+stroke.speed/850)
-        return max(0.12,stroke.width*(0.025+0.975*pow(p,0.4))*velocity/2)
+        return stroke.calligraphy.pressureRadius(width:stroke.width,pressure:stroke.pressure,speed:stroke.speed)
     }
 
     override func mouseDown(with event:NSEvent) {
@@ -426,7 +428,8 @@ final class InkView: NSView {
         let point=convert(event.locationInWindow,from:nil)
         let color=tool == .eraser ? NSColor.black.withAlphaComponent(eraserOpacity) : ink
         let stroke=MetalInkStroke(color:color,tool:tool,width:thickness,bend:nibBend,
-            effect:tool == .eraser ? eraserSoftness : glowIntensity,pressureAllowed:tool == .inkBrush && pressureEnabled)
+            effect:tool == .eraser ? eraserSoftness : glowIntensity,pressureAllowed:tool == .inkBrush && pressureEnabled,
+            calligraphy:calligraphy)
         if stroke.pressureAllowed,let pressure=tabletPressure(event) {
             stroke.usesPressure=true; stroke.pressure=pressure
         }
@@ -479,7 +482,7 @@ final class InkView: NSView {
             stroke.samples.append(MetalInkSample(point:raw,radius:r))
         }
         stroke.raw = raw; stroke.timestamp = event.timestamp
-        if finishing,stroke.tool == .inkBrush,stroke.usesPressure,stroke.samples.count > 1 {
+        if finishing,stroke.tool == .inkBrush,stroke.usesPressure,stroke.calligraphy.taper>0,stroke.samples.count > 1 {
             // Taper only the uncommitted end, over a short physical distance.
             // Avoid retroactively changing the body of the stroke.
             let end = stroke.samples.count-1
@@ -489,7 +492,7 @@ final class InkView: NSView {
             for i in stride(from:end,through:first,by:-1) {
                 if i < end { remaining += distance(stroke.samples[i].point,stroke.samples[i+1].point) }
                 let t = min(1,remaining/taperLength)
-                stroke.samples[i].radius *= 0.24+0.76*t*t*(3-2*t)
+                stroke.samples[i].radius *= stroke.calligraphy.taperFactor(t)
             }
         }
         stroke.rebuildTail(finished:finishing)

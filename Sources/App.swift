@@ -72,6 +72,11 @@ final class App: NSObject, NSApplicationDelegate, NSWindowDelegate, NSPopoverDel
     private var bendSlider: NSSlider?
     private var bendLabel: NSTextField?
     private var brushBend: CGFloat = 0
+    private var calligraphy=CalligraphySettings.standard
+    private let penPopover=NSPopover()
+    private var penButton:NSButton?
+    private var penSliders:[NSSlider]=[]
+    private var penValues:[NSTextField]=[]
     private struct ToolSettings {
         var diameter: CGFloat
         var opacity: CGFloat
@@ -187,6 +192,11 @@ final class App: NSObject, NSApplicationDelegate, NSWindowDelegate, NSPopoverDel
         defaults.removeObject(forKey:"brushTrail")
         brushSettings.effect = savedSetting("glowIntensity",1,0,1)
         brushBend = savedSetting("brushBend",0,0,1)
+        calligraphy.angle=savedSetting("penAngle",-45,-90,90)
+        calligraphy.sensitivity=savedSetting("penSensitivity",1,0,1)
+        calligraphy.minimumWidth=savedSetting("penMinimumWidth",0.025,0,0.5)
+        calligraphy.taper=savedSetting("penTaper",0.76,0,1)
+        penPopover.behavior = .transient
         micGain.doubleValue = max(0,min(18,defaults.double(forKey: "micGainDB")))
         micGain.target = self; micGain.action = #selector(micGainChanged(_:))
         micGain.isContinuous = true
@@ -409,7 +419,98 @@ final class App: NSObject, NSApplicationDelegate, NSWindowDelegate, NSPopoverDel
             if let screen = selectedScreen { createToolbar(screen: screen); showSettings() }
         }
     }
-    private func closeSettings() { stopMicPreview(); if settingsPopover.isShown { settingsPopover.performClose(nil) } }
+    private func closeSettings() {
+        stopMicPreview()
+        if settingsPopover.isShown { settingsPopover.performClose(nil) }
+        if penPopover.isShown { penPopover.performClose(nil) }
+    }
+    @objc func showPenSettings() {
+        guard currentTool == .inkBrush,!busy,dialogDepth==0,savePanel==nil,let anchor=penButton else { return }
+        if penPopover.isShown { penPopover.performClose(nil); return }
+        closeSettings()
+        if penPopover.contentViewController==nil {
+            let heading=NSTextField(labelWithString:"Каллиграфия")
+            heading.font = .systemFont(ofSize:16,weight:.semibold)
+            let stack=NSStackView(views:[heading])
+            stack.orientation = .vertical; stack.alignment = .leading; stack.spacing=10
+            stack.translatesAutoresizingMaskIntoConstraints=false
+            let specs:[(String,Double,Double,String)] = [
+                ("Угол пера",-90,90,"Ориентация плоского наконечника. Используется при изгибе больше 0%."),
+                ("Чувствительность",0,100,"При большем значении толщина быстрее растёт от лёгкого нажима."),
+                ("Мин. толщина",0,50,"Минимальная доля толщины при лёгком нажиме."),
+                ("Сужение конца",0,100,"Насколько тонким становится конец штриха при отпускании пера.")
+            ]
+            for (index,spec) in specs.enumerated() {
+                let name=NSTextField(labelWithString:spec.0)
+                name.font = .systemFont(ofSize:12,weight:.medium)
+                let value=NSTextField(labelWithString:"")
+                value.font = .monospacedDigitSystemFont(ofSize:12,weight:.medium)
+                value.alignment = .right
+                value.widthAnchor.constraint(equalToConstant:62).isActive=true
+                let spacer=NSView()
+                spacer.setContentHuggingPriority(.defaultLow,for:.horizontal)
+                let header=NSStackView(views:[name,spacer,value])
+                header.orientation = .horizontal; header.alignment = .centerY
+                let slider=NSSlider(value:0,minValue:spec.1,maxValue:spec.2,target:self,action:#selector(penSettingChanged(_:)))
+                slider.tag=index; slider.isContinuous=true; slider.toolTip=spec.3
+                slider.widthAnchor.constraint(equalToConstant:246).isActive=true
+                header.widthAnchor.constraint(equalTo:slider.widthAnchor).isActive=true
+                let cell=NSStackView(views:[header,slider])
+                cell.orientation = .vertical; cell.alignment = .leading; cell.spacing=3
+                stack.addArrangedSubview(cell)
+                penSliders.append(slider); penValues.append(value)
+            }
+            let reset=NSButton(title:"По умолчанию",target:self,action:#selector(resetPenSettings))
+            reset.bezelStyle = .rounded
+            stack.addArrangedSubview(reset)
+            let controller=NSViewController()
+            let content=NSView(frame:.zero)
+            content.addSubview(stack)
+            NSLayoutConstraint.activate([stack.leadingAnchor.constraint(equalTo:content.leadingAnchor,constant:16),
+                stack.trailingAnchor.constraint(equalTo:content.trailingAnchor,constant:-16),
+                stack.topAnchor.constraint(equalTo:content.topAnchor,constant:14),
+                stack.bottomAnchor.constraint(equalTo:content.bottomAnchor,constant:-14)])
+            controller.view=content
+            penPopover.contentViewController=controller
+            penPopover.contentSize=CGSize(width:278,height:ceil(stack.fittingSize.height)+28)
+        }
+        syncPenSettings()
+        toolbar?.makeKeyAndOrderFront(nil)
+        if !NSApp.isActive { NSApp.activate(ignoringOtherApps:true) }
+        penPopover.show(relativeTo:anchor.bounds,of:anchor,preferredEdge:.maxY)
+    }
+    private func syncPenSettings() {
+        guard penSliders.count==4,penValues.count==4 else { return }
+        let values=[calligraphy.angle,calligraphy.sensitivity*100,calligraphy.minimumWidth*100,calligraphy.taper*100]
+        for (index,value) in values.enumerated() {
+            if penSliders[index].doubleValue != Double(value) { penSliders[index].doubleValue=Double(value) }
+            penValues[index].stringValue=String(format:index==0 ? "%.0f°" : (index==2 ? "%.1f%%" : "%.0f%%"),Double(value))
+            penSliders[index].isEnabled=index==0 || pressureEnabled
+        }
+    }
+    private func applyPenSettings() {
+        ink?.calligraphy=calligraphy
+        defaults.set(Double(calligraphy.angle),forKey:"penAngle")
+        defaults.set(Double(calligraphy.sensitivity),forKey:"penSensitivity")
+        defaults.set(Double(calligraphy.minimumWidth),forKey:"penMinimumWidth")
+        defaults.set(Double(calligraphy.taper),forKey:"penTaper")
+        syncPenSettings()
+    }
+    @objc private func penSettingChanged(_ sender:NSSlider) {
+        let value=CGFloat(sender.doubleValue)
+        switch sender.tag {
+        case 0: calligraphy.angle=max(-90,min(90,value.rounded()))
+        case 1: calligraphy.sensitivity=max(0,min(100,value))/100
+        case 2: calligraphy.minimumWidth=max(0,min(50,value))/100
+        case 3: calligraphy.taper=max(0,min(100,value))/100
+        default:return
+        }
+        applyPenSettings()
+    }
+    @objc private func resetPenSettings() {
+        calligraphy = .standard
+        applyPenSettings()
+    }
     @objc func showSettings() {
         guard !busy, !recording, savePanel == nil, dialogDepth == 0 else { return }
         if settingsPopover.isShown { closeSettings(); return }
@@ -448,7 +549,7 @@ final class App: NSObject, NSApplicationDelegate, NSWindowDelegate, NSPopoverDel
         regionBorder?.orderOut(nil); regionBorder = nil; regionBorderView = nil
         canvas?.orderOut(nil); canvas = nil
         toolbar?.orderOut(nil); toolbar = nil
-        toolControl = nil; paperButton = nil; paletteLabel = nil; editingPaper = false; recordButton = nil; pressureToggle = nil; settingsButton = nil; openButton = nil
+        toolControl = nil; paperButton = nil; paletteLabel = nil; editingPaper = false; recordButton = nil; pressureToggle = nil; settingsButton = nil; openButton = nil; penButton=nil
         clearCanvasButton = nil; closeCanvasButton = nil
         ink = nil; region = nil
         resizeButton = nil; brushLabel = nil; brushWidthSlider = nil
@@ -585,6 +686,7 @@ final class App: NSObject, NSApplicationDelegate, NSWindowDelegate, NSPopoverDel
         view.pressureEnabled = pressureEnabled
         view.glowIntensity = brushSettings.effect
         view.nibBend = brushBend
+        view.calligraphy=calligraphy
         view.eraserOpacity = eraserSettings.opacity
         view.eraserSoftness = eraserSettings.effect
         view.onHistoryChange = { [weak self] in self?.syncClearButton() }
@@ -966,7 +1068,9 @@ final class App: NSObject, NSApplicationDelegate, NSWindowDelegate, NSPopoverDel
         let pressure = NSButton(checkboxWithTitle:"Нажим",target:self,action:#selector(pressureChanged(_:)))
         pressure.controlSize = .regular; pressure.state = pressureEnabled ? .on : .off; pressureToggle = pressure
         pressure.heightAnchor.constraint(equalToConstant:ToolbarStyle.height).isActive = true
-        let toolGroup = group("",[tools,undoButton,redoButton,pressure])
+        let pen=button("Перо","slider.horizontal.3",#selector(showPenSettings),"Настройки каллиграфии")
+        penButton=pen
+        let toolGroup = group("",[tools,undoButton,redoButton,pressure,pen])
         let parameters = [
             parameter("Размер",width,widthValue),
             parameter("Плотность",opacity,opacityValue),
@@ -1124,6 +1228,8 @@ final class App: NSObject, NSApplicationDelegate, NSWindowDelegate, NSPopoverDel
         effectTitle?.stringValue = erasing ? "Мягкость" : "Свечение"
         glowSlider?.toolTip = erasing ? "Мягкость края ластика" : "Интенсивность свечения чернил"
         pressureToggle?.isEnabled = currentTool == .inkBrush
+        penButton?.isEnabled = currentTool == .inkBrush
+        if currentTool != .inkBrush && penPopover.isShown { penPopover.performClose(nil) }
         bendSlider?.isEnabled = currentTool == .inkBrush
         bendSlider?.doubleValue = Double(brushBend)*100
         bendLabel?.stringValue = String(format:"%.0f%%",Double(brushBend)*100)
@@ -1193,6 +1299,7 @@ final class App: NSObject, NSApplicationDelegate, NSWindowDelegate, NSPopoverDel
         pressureEnabled = sender.state == .on
         ink?.pressureEnabled = pressureEnabled
         defaults.set(pressureEnabled, forKey: "pressureEnabled")
+        syncPenSettings()
     }
     private func strokeWidthText() -> String {
         guard currentTool != .cursor else { return "—" }

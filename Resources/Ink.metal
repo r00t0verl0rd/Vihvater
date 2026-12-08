@@ -4,16 +4,17 @@ using namespace metal;
 // Only the core is rasterized. The halo is a convolution of the union
 // of all core segments, never a separate glow emitted by each segment.
 struct Segment { float4 a; float4 b; };
-struct StampUniforms { float4 surface; };
+struct StampUniforms { float4 surface; float4 orientation; };
 struct StampVertex {
     float4 position [[position]];
     float4 a [[flat]];
     float4 b [[flat]];
     float4 metric [[flat]];
 };
-static float2 nibMetric(float2 p,float ratio) {
-    constexpr float q=0.70710678118;
-    return ratio>=0.9999 ? p : float2((p.x-p.y)*q,(p.x+p.y)*q/ratio);
+static float2 nibMetric(float2 p,float ratio,float2 orientation) {
+    if(ratio>=0.9999) return p;
+    // Rotate into the nib's major/minor axes before stretching.
+    return float2(dot(p,orientation),dot(p,float2(-orientation.y,orientation.x))/ratio);
 }
 vertex StampVertex ink_stamp_vertex(uint vertexID [[vertex_id]],
                                    uint instanceID [[instance_id]],
@@ -26,7 +27,7 @@ vertex StampVertex ink_stamp_vertex(uint vertexID [[vertex_id]],
     float2 lo=min(s.a.xy,s.b.xy)-margin;
     float2 hi=max(s.a.xy,s.b.xy)+margin;
     float2 clip=mix(lo,hi,corners[vertexID])*u.surface.z/u.surface.xy*2.0-1.0;
-    float2 ab=nibMetric(s.b.xy-s.a.xy,u.surface.w);
+    float2 ab=nibMetric(s.b.xy-s.a.xy,u.surface.w,u.orientation.xy);
     float len=length(ab);
     float dr=s.b.z-s.a.z;
     float slope=abs(dr)<len ? dr*rsqrt(max(0.000001,len*len-dr*dr)) : 0.0;
@@ -40,7 +41,7 @@ fragment float4 ink_core_fragment(StampVertex in [[stage_in]],
                                   constant StampUniforms &u [[buffer(1)]]) {
     float ratio=u.surface.w;
     float2 p=in.position.xy/u.surface.z;
-    float2 pa=nibMetric(p-in.a.xy,ratio);
+    float2 pa=nibMetric(p-in.a.xy,ratio,u.orientation.xy);
     float2 axis=in.metric.xy;
     float len=in.metric.z;
     float dr=in.b.z-in.a.z;
