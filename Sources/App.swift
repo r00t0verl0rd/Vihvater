@@ -582,7 +582,7 @@ final class App: NSObject, NSApplicationDelegate, NSWindowDelegate, NSPopoverDel
             if let image = NSImage(systemSymbolName:symbol,accessibilityDescription:tip ?? title) {
                 b.image = image; b.imagePosition = title.isEmpty ? .imageOnly : .imageLeading
             } else if title.isEmpty { b.title = String((tip ?? "?").prefix(1)) }
-            b.heightAnchor.constraint(greaterThanOrEqualToConstant:32).isActive = true
+            b.heightAnchor.constraint(equalToConstant:ToolbarStyle.height).isActive = true
             b.widthAnchor.constraint(greaterThanOrEqualToConstant:34).isActive = true
             return b
         }
@@ -592,17 +592,19 @@ final class App: NSObject, NSApplicationDelegate, NSWindowDelegate, NSPopoverDel
         }
         func row(_ views:[NSView]) -> NSStackView {
             let stack = NSStackView(views:views); stack.orientation = .horizontal
-            stack.alignment = .centerY; stack.spacing = 6; return stack
+            stack.alignment = .centerY; stack.spacing = ToolbarStyle.gap; return stack
         }
         func space() -> NSView { let v = NSView(); v.setContentHuggingPriority(.defaultLow,for:.horizontal); return v }
         func slider(_ value:Double,_ min:Double,_ max:Double,_ action:Selector,_ tip:String,_ w:CGFloat = 70) -> NSSlider {
             let s = NSSlider(value:value,minValue:min,maxValue:max,target:self,action:action)
             s.controlSize = .large; s.isContinuous = true; s.toolTip = tip
-            s.widthAnchor.constraint(equalToConstant:w).isActive = true; return s
+            s.widthAnchor.constraint(equalToConstant:w).isActive = true
+            s.heightAnchor.constraint(equalToConstant:ToolbarStyle.height).isActive = true; return s
         }
         let labels = ["Чернила","Маркер","Ластик","Курсор"]
         let tools = NSSegmentedControl(labels:labels,trackingMode:.selectOne,target:self,action:#selector(toolChanged(_:)))
         tools.controlSize = .large; tools.segmentStyle = .rounded
+        tools.heightAnchor.constraint(equalToConstant:ToolbarStyle.height).isActive = true
         for (i,symbol) in ["paintbrush.pointed.fill","highlighter","eraser","cursorarrow"].enumerated() {
             if let image = NSImage(systemSymbolName:symbol,accessibilityDescription:labels[i]) {
                 tools.setImage(image,forSegment:i); tools.setLabel("",forSegment:i)
@@ -612,18 +614,19 @@ final class App: NSObject, NSApplicationDelegate, NSWindowDelegate, NSPopoverDel
         tools.selectedSegment = currentTool.rawValue; toolControl = tools
         let strip = HueStrip(frame:.zero); hueStrip = strip
         strip.widthAnchor.constraint(equalToConstant:100).isActive = true
-        strip.heightAnchor.constraint(equalToConstant:32).isActive = true
+        strip.heightAnchor.constraint(equalToConstant:ToolbarStyle.height).isActive = true
         strip.toolTip = "Оттенок"; strip.onColor = { [weak self] c in self?.selectHue(c) }
         let field = InkColorField(frame:.zero); colorField = field
         field.widthAnchor.constraint(equalToConstant:85).isActive = true
-        field.heightAnchor.constraint(equalToConstant:35).isActive = true
+        field.heightAnchor.constraint(equalToConstant:ToolbarStyle.height).isActive = true
         field.toolTip = "Насыщенность / яркость"
         field.onChange = { [weak self] sat,val in
             guard let self = self else { return }
             self.setInkColor(NSColor(hue:self.selectedHue,saturation:sat,brightness:val,alpha:self.currentColor.alphaComponent))
         }
         let preview = InkColorPreview(frame:.zero); colorPreview = preview
-        preview.widthAnchor.constraint(equalToConstant:28).isActive = true; preview.heightAnchor.constraint(equalToConstant:30).isActive = true
+        preview.widthAnchor.constraint(equalToConstant:ToolbarStyle.height).isActive = true; preview.heightAnchor.constraint(equalToConstant:ToolbarStyle.height).isActive = true
+        preview.toolTip = "Текущий цвет чернил"
         let opacity = slider(100,5,100,#selector(opacityChanged(_:)),"Непрозрачность",65); opacitySlider = opacity
         let opacityValue = label("100%"); opacityValue.widthAnchor.constraint(equalToConstant:32).isActive = true; opacityLabel = opacityValue
         let undoButton = button("","arrow.uturn.backward",#selector(undo),"Отмена (⌘Z)")
@@ -632,26 +635,30 @@ final class App: NSObject, NSApplicationDelegate, NSWindowDelegate, NSPopoverDel
         let config = button("","gearshape",#selector(showSettings),"Настройки записи"); settingsButton = config
         let record = button(recording ? "Стоп" : "Запись",recording ? "stop.circle.fill" : "record.circle",#selector(toggleRecord))
         record.contentTintColor = .systemRed; recordButton = record
-        let primary = row([tools,strip,field,preview])
+        let palette = row([strip,field,preview])
+        let primary = row([tools,palette])
+        primary.setCustomSpacing(12,after:tools)
         let actions = row([undoButton,redoButton,clearButton,config,record])
         let width = slider(Double(thickness),1,24,#selector(widthChanged(_:)),"Толщина",72)
         let widthValue = label(strokeWidthText()); widthValue.widthAnchor.constraint(equalToConstant:59).isActive = true; brushLabel = widthValue
-        widthValue.toolTip = "Диаметр штриха в пунктах; для чернил с нажимом — максимальный"
+        widthValue.toolTip = "Размер в пунктах: максимальный диаметр чернил, широкая грань маркера или диаметр ластика"
         let smooth = slider(Double(smoothing)*100,0,100,#selector(smoothChanged(_:)),"Сглаживание",72)
         let smoothValue = label(String(format:"%.0f%%",Double(smoothing)*100)); smoothValue.widthAnchor.constraint(equalToConstant:32).isActive = true; smoothLabel = smoothValue
         let pressure = NSButton(checkboxWithTitle:"Нажим",target:self,action:#selector(pressureChanged(_:)))
         pressure.controlSize = .large; pressure.state = pressureEnabled ? .on : .off; pressureToggle = pressure
+        pressure.heightAnchor.constraint(equalToConstant:ToolbarStyle.height).isActive = true
         let brush = button("Кисть","slider.horizontal.3",#selector(showBrushOptions),"Чувствительность и шлейф")
         let adjustments = row([label("Толщина"),width,widthValue,label("Плавность"),smooth,smoothValue,
-                               label("Альфа"),opacity,opacityValue,pressure,brush])
+                               label("Плотность"),opacity,opacityValue,pressure,brush])
         let open = button("",isBoard ? "rectangle" : "viewfinder",#selector(prepareCanvas),isBoard ? "Открыть холст" : "Выбрать область / слой")
         openButton = open
         var boardControls:[NSView] = [open]
         if isBoard {
             let well = NSColorWell(frame:.zero); well.color = boardPaper; well.target = self
             well.action = #selector(paperChanged(_:)); well.toolTip = "Цвет фона"
-            well.widthAnchor.constraint(equalToConstant:34).isActive = true; well.heightAnchor.constraint(equalToConstant:30).isActive = true; paperWell = well
+            well.widthAnchor.constraint(equalToConstant:ToolbarStyle.height).isActive = true; well.heightAnchor.constraint(equalToConstant:ToolbarStyle.height).isActive = true; paperWell = well
             let sizes = NSPopUpButton(); sizes.controlSize = .large
+            sizes.heightAnchor.constraint(equalToConstant:ToolbarStyle.height).isActive = true
             sizes.addItems(withTitles:["Формат","16:9","4:3","1:1","Свободный размер"])
             sizes.target = self; sizes.action = #selector(sizeChanged(_:)); sizeMenu = sizes
             let resize = button("Размер","arrow.up.left.and.arrow.down.right",#selector(toggleBoardResize),"Свободный размер: Option + край / угол")

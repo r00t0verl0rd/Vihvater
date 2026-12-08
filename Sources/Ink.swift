@@ -10,6 +10,44 @@ enum DrawingTool: Int {
     }
 }
 
+// A rigid 45-degree chisel nib. Its broad edge is the nominal width;
+// the narrow edge is 24% as wide. The same geometry drives the cursor.
+private enum ChiselNib {
+    static func corners(at p: CGPoint, width: CGFloat) -> [CGPoint] {
+        let q = CGFloat(1)/sqrt(CGFloat(2))
+        let a = width/2, b = width*0.12
+        return [(-a,-b),(a,-b),(a,b),(-a,b)].map { u,v in
+            CGPoint(x:p.x+q*(u+v),y:p.y+q*(-u+v))
+        }
+    }
+
+    private static func cross(_ a: CGPoint,_ b: CGPoint,_ c: CGPoint) -> CGFloat {
+        (b.x-a.x)*(c.y-a.y)-(b.y-a.y)*(c.x-a.x)
+    }
+    // Convex hull of the nib at both ends of a short movement is its exact
+    // swept footprint. Every polygon winds the same way, so overlaps within
+    // a stroke are filled once, without dark seams or round caps.
+    static func sweep(_ path: CGMutablePath, from a: CGPoint, to b: CGPoint, width: CGFloat) {
+        let points = (corners(at:a,width:width)+corners(at:b,width:width)).sorted {
+            $0.x == $1.x ? $0.y < $1.y : $0.x < $1.x
+        }
+        var lower: [CGPoint] = [], upper: [CGPoint] = []
+        for p in points {
+            while lower.count >= 2 && cross(lower[lower.count-2],lower[lower.count-1],p) <= 0 { lower.removeLast() }
+            lower.append(p)
+        }
+        for p in points.reversed() {
+            while upper.count >= 2 && cross(upper[upper.count-2],upper[upper.count-1],p) <= 0 { upper.removeLast() }
+            upper.append(p)
+        }
+        let hull = Array(lower.dropLast())+Array(upper.dropLast())
+        guard let first = hull.first,hull.count >= 3 else { return }
+        path.move(to:first)
+        for p in hull.dropFirst() { path.addLine(to:p) }
+        path.closeSubpath()
+    }
+}
+
 final class InkView: NSView {
     private struct Sample {
         var point: CGPoint
@@ -117,9 +155,20 @@ final class InkView: NSView {
             }
             // Exact nominal diameter in points; nothing is filled inside the
             // ring. At low pen pressure the actual ink can be narrower.
-            let circle = NSBezierPath(ovalIn:CGRect(x:center.x-radius,y:center.y-radius,
-                                                    width:diameter,height:diameter))
-            outline(circle,width:0.9)
+            if selectedTool == .marker {
+                let nib = NSBezierPath()
+                let points = ChiselNib.corners(at:center,width:diameter)
+                if let first = points.first {
+                    nib.move(to:first)
+                    for p in points.dropFirst() { nib.line(to:p) }
+                    nib.close()
+                }
+                outline(nib,width:0.9)
+            } else {
+                let circle = NSBezierPath(ovalIn:CGRect(x:center.x-radius,y:center.y-radius,
+                                                        width:diameter,height:diameter))
+                outline(circle,width:0.9)
+            }
             guard !erasing else { return true }
 
             // Place the small tool silhouette above/right of the ring so it
@@ -306,10 +355,13 @@ final class InkView: NSView {
     private func segment(_ stroke: Stroke,_ i: Int, into path: CGMutablePath) {
         let points = stroke.samples
         let a = points[i], b = points[i+1]
-        disk(path,a.point,a.radius)
+        let chisel = stroke.tool == .marker
+        if !chisel { disk(path,a.point,a.radius) }
         let d = distance(a.point,b.point)
         if stroke.smoothing <= 0.001 || d < 0.001 {
-            ribbon(path,a.point,b.point,a.radius,b.radius); return
+            if chisel { ChiselNib.sweep(path,from:a.point,to:b.point,width:stroke.width) }
+            else { ribbon(path,a.point,b.point,a.radius,b.radius) }
+            return
         }
         let p0 = points[max(0,i-1)].point
         let p3 = points[min(points.count-1,i+2)].point
@@ -329,7 +381,8 @@ final class InkView: NSView {
                             y:u*u*u*a.point.y+3*u*u*t*c1.y+3*u*t*t*c2.y+t*t*t*b.point.y)
             let eased = t*t*(3-2*t)
             let r = a.radius+(b.radius-a.radius)*eased
-            ribbon(path,last,p,lastR,r)
+            if chisel { ChiselNib.sweep(path,from:last,to:p,width:stroke.width) }
+            else { ribbon(path,last,p,lastR,r) }
             last = p; lastR = r
         }
     }
@@ -355,7 +408,8 @@ final class InkView: NSView {
         }
         let tail = CGMutablePath()
         if count == 1, let first = stroke.samples.first {
-            disk(tail,first.point,first.radius)
+            if stroke.tool == .marker { ChiselNib.sweep(tail,from:first.point,to:first.point,width:stroke.width) }
+            else { disk(tail,first.point,first.radius) }
         } else if stroke.committedCount < count-1 {
             for i in stroke.committedCount..<(count-1) { segment(stroke,i,into:tail) }
         }
@@ -456,75 +510,110 @@ final class InkView: NSView {
     func clear() { strokes.removeAll(); undone.removeAll(); active = nil; needsDisplay = true }
 }
 
+// Shared visual metrics for the native toolbar and its color controls.
+@MainActor
+enum ToolbarStyle {
+    static let height: CGFloat = 32
+    static let gap: CGFloat = 7
+    static let paletteRadius: CGFloat = 9
+    static func track(_ bounds: CGRect) -> CGRect { bounds.insetBy(dx:1.5,dy:1.5) }
+    static func range(_ track: CGRect) -> CGRect { track.insetBy(dx:7,dy:7) }
+    static func shape(_ rect: CGRect) -> NSBezierPath {
+        NSBezierPath(roundedRect:rect,xRadius:paletteRadius,yRadius:paletteRadius)
+    }
+    static func border(_ rect: CGRect) {
+        let path = shape(rect)
+        NSColor.separatorColor.setStroke(); path.lineWidth = 1; path.stroke()
+    }
+    static func marker(at p: CGPoint, color: NSColor) {
+        let ring = NSBezierPath(ovalIn:CGRect(x:p.x-5,y:p.y-5,width:10,height:10))
+        color.withAlphaComponent(1).setFill(); ring.fill()
+        NSColor.black.withAlphaComponent(0.85).setStroke(); ring.lineWidth = 3; ring.stroke()
+        NSColor.white.setStroke(); ring.lineWidth = 1.5; ring.stroke()
+    }
+}
+
 final class HueStrip: NSView {
     var onColor: ((NSColor) -> Void)?
     var hue: CGFloat = 0.6 { didSet { needsDisplay = true } }
+    override func acceptsFirstMouse(for event: NSEvent?) -> Bool { true }
     override func draw(_ dirtyRect: NSRect) {
-        let colors = (0...6).map { NSColor(hue: CGFloat($0)/6, saturation: 1, brightness: 1, alpha: 1) }
-        NSGradient(colors: colors)?.draw(in: bounds.insetBy(dx: 1, dy: 3), angle: 0)
-        let x = 1 + hue * (bounds.width - 2)
-        NSColor.white.setStroke()
-        let marker = NSBezierPath(ovalIn: NSRect(x: x-5, y: bounds.midY-6, width: 10, height: 12))
-        marker.lineWidth = 2; marker.stroke()
+        let track = ToolbarStyle.track(bounds), range = ToolbarStyle.range(track)
+        guard range.width > 0,range.height > 0 else { return }
+        let colors = (0...6).map { NSColor(hue:CGFloat($0)/6,saturation:1,brightness:1,alpha:1) }
+        NSGraphicsContext.saveGraphicsState()
+        ToolbarStyle.shape(track).addClip()
+        NSGradient(colors:colors)?.draw(from:CGPoint(x:range.minX,y:range.midY),
+            to:CGPoint(x:range.maxX,y:range.midY),
+            options:[.drawsBeforeStartingLocation,.drawsAfterEndingLocation])
+        NSGraphicsContext.restoreGraphicsState()
+        ToolbarStyle.border(track)
+        ToolbarStyle.marker(at:CGPoint(x:range.minX+hue*range.width,y:range.midY),
+                            color:NSColor(hue:hue,saturation:1,brightness:1,alpha:1))
     }
     override func mouseDown(with event: NSEvent) { pick(event) }
     override func mouseDragged(with event: NSEvent) { pick(event) }
     private func pick(_ event: NSEvent) {
-        hue = max(0, min(1, convert(event.locationInWindow, from: nil).x / max(1, bounds.width)))
-        onColor?(NSColor(hue: hue, saturation: 1, brightness: 1, alpha: 1))
-        needsDisplay = true
+        let range = ToolbarStyle.range(ToolbarStyle.track(bounds))
+        hue = max(0,min(1,(convert(event.locationInWindow,from:nil).x-range.minX)/max(1,range.width)))
+        onColor?(NSColor(hue:hue,saturation:1,brightness:1,alpha:1))
     }
 }
 
-// Compact two-dimensional saturation/brightness field, kept inside the
-// existing excluded toolbar window (no extra capture-visible popup).
 final class InkColorField: NSView {
     var hue: CGFloat = 0.6 { didSet { needsDisplay = true } }
     var saturation: CGFloat = 1 { didSet { needsDisplay = true } }
     var brightness: CGFloat = 1 { didSet { needsDisplay = true } }
     var onChange: ((CGFloat,CGFloat)->Void)?
     override var isFlipped: Bool { true }
+    override func acceptsFirstMouse(for event: NSEvent?) -> Bool { true }
     override func draw(_ dirtyRect: NSRect) {
-        let r = bounds.insetBy(dx:2,dy:2)
-        guard r.width > 0,r.height > 0 else { return }
+        let track = ToolbarStyle.track(bounds),range = ToolbarStyle.range(track)
+        guard range.width > 0,range.height > 0 else { return }
         NSGraphicsContext.saveGraphicsState()
-        NSBezierPath(roundedRect:r,xRadius:5,yRadius:5).addClip()
+        ToolbarStyle.shape(track).addClip()
         let vivid = NSColor(hue:hue,saturation:1,brightness:1,alpha:1)
-        NSGradient(starting:.white,ending:vivid)?.draw(in:r,angle:0)
-        // Explicit gradient endpoints, independent of flipped view coordinates.
-        NSGradient(starting:NSColor.black.withAlphaComponent(0),ending:.black)?
-            .draw(from:CGPoint(x:r.midX,y:r.minY),to:CGPoint(x:r.midX,y:r.maxY),options:[])
+        let extend: NSGradient.DrawingOptions = [.drawsBeforeStartingLocation,.drawsAfterEndingLocation]
+        NSGradient(starting:.white,ending:vivid)?.draw(
+            from:CGPoint(x:range.minX,y:range.midY),to:CGPoint(x:range.maxX,y:range.midY),options:extend)
+        NSGradient(starting:NSColor.black.withAlphaComponent(0),ending:.black)?.draw(
+            from:CGPoint(x:range.midX,y:range.minY),to:CGPoint(x:range.midX,y:range.maxY),options:extend)
         NSGraphicsContext.restoreGraphicsState()
-        let x = r.minX+saturation*r.width, y = r.minY+(1-brightness)*r.height
-        let ring = NSBezierPath(ovalIn:CGRect(x:x-5,y:y-5,width:10,height:10))
-        NSColor.black.setStroke(); ring.lineWidth = 3; ring.stroke()
-        NSColor.white.setStroke(); ring.lineWidth = 1.5; ring.stroke()
+        ToolbarStyle.border(track)
+        ToolbarStyle.marker(at:CGPoint(x:range.minX+saturation*range.width,
+                                      y:range.minY+(1-brightness)*range.height),
+                            color:NSColor(hue:hue,saturation:saturation,brightness:brightness,alpha:1))
     }
     override func mouseDown(with event: NSEvent) { pick(event) }
     override func mouseDragged(with event: NSEvent) { pick(event) }
     private func pick(_ event: NSEvent) {
-        let p = convert(event.locationInWindow,from:nil), r = bounds.insetBy(dx:2,dy:2)
-        saturation = max(0,min(1,(p.x-r.minX)/max(1,r.width)))
-        brightness = 1-max(0,min(1,(p.y-r.minY)/max(1,r.height)))
+        let p = convert(event.locationInWindow,from:nil)
+        let range = ToolbarStyle.range(ToolbarStyle.track(bounds))
+        saturation = max(0,min(1,(p.x-range.minX)/max(1,range.width)))
+        brightness = 1-max(0,min(1,(p.y-range.minY)/max(1,range.height)))
         onChange?(saturation,brightness)
     }
 }
+
 final class InkColorPreview: NSView {
     var color = NSColor.white { didSet { needsDisplay = true } }
     override func draw(_ dirtyRect: NSRect) {
-        let r = bounds.insetBy(dx:2,dy:2)
-        let path = NSBezierPath(roundedRect:r,xRadius:5,yRadius:5)
+        let track = ToolbarStyle.track(bounds)
+        guard track.width > 0,track.height > 0 else { return }
+        let path = ToolbarStyle.shape(track)
         NSGraphicsContext.saveGraphicsState(); path.addClip()
-        let tile: CGFloat = 6
-        for y in 0..<max(1,Int(ceil(r.height/tile))) {
-            for x in 0..<max(1,Int(ceil(r.width/tile))) {
-                ((x+y)%2 == 0 ? NSColor.lightGray : NSColor.darkGray).setFill()
-                CGRect(x:r.minX+CGFloat(x)*tile,y:r.minY+CGFloat(y)*tile,width:tile,height:tile).fill()
+        if color.alphaComponent < 0.999 {
+            let tile: CGFloat = 6
+            for y in 0..<max(1,Int(ceil(track.height/tile))) {
+                for x in 0..<max(1,Int(ceil(track.width/tile))) {
+                    ((x+y)%2 == 0 ? NSColor.lightGray : NSColor.darkGray).setFill()
+                    CGRect(x:track.minX+CGFloat(x)*tile,y:track.minY+CGFloat(y)*tile,width:tile,height:tile).fill()
+                }
             }
         }
         color.setFill(); path.fill()
         NSGraphicsContext.restoreGraphicsState()
-        NSColor.separatorColor.setStroke(); path.lineWidth = 1; path.stroke()
+        ToolbarStyle.border(track)
     }
 }
 
