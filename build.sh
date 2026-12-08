@@ -44,6 +44,14 @@ app="$stage/Vihvater.app"
 mkdir -p "$app/Contents/MacOS" "$app/Contents/Resources" "$stage/AppIcon.iconset"
 cp Info.plist "$app/Contents/Info.plist"
 cp Resources/Ink.metal "$app/Contents/Resources/Ink.metal"
+# Full Xcode can precompile and validate the GPU shader. Command Line
+# Tools installations without the Metal toolchain use runtime compilation.
+if xcrun -sdk macosx metal -v >/dev/null 2>&1; then
+  xcrun -sdk macosx metal -mmacosx-version-min=13.0 -c Resources/Ink.metal -o "$stage/Ink.air"
+  xcrun -sdk macosx metallib "$stage/Ink.air" -o "$app/Contents/Resources/Ink.metallib"
+else
+  echo "Metal compiler unavailable; bundled shader will compile on the first canvas."
+fi
 /usr/bin/plutil -lint "$app/Contents/Info.plist"
 sdk="$(xcrun --sdk macosx --show-sdk-path)"
 swift_flags=(-swift-version 5 -O -whole-module-optimization)

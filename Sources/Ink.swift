@@ -37,7 +37,7 @@ final class InkView: NSView {
     }
     override var isFlipped:Bool { true }
     override var acceptsFirstResponder:Bool { true }
-    override func acceptsFirstMouse(for event:NSEvent)->Bool { true }
+    override func acceptsFirstMouse(for event:NSEvent?)->Bool { true }
     init(frame:CGRect,renderer:MetalInkRenderer) {
         self.renderer=renderer
         super.init(frame:frame)
@@ -48,8 +48,8 @@ final class InkView: NSView {
         metalLayer.colorspace=CGColorSpace(name:CGColorSpace.sRGB)
         metalLayer.maximumDrawableCount=3
         metalLayer.allowsNextDrawableTimeout=true
-        wantsLayer=true
         layer=metalLayer
+        wantsLayer=true
     }
     required init?(coder:NSCoder) { return nil }
     override func layout() { super.layout(); requestRender() }
@@ -88,7 +88,15 @@ final class InkView: NSView {
                 }
             }
         if submitted { inFlight+=1 }
-        else { renderPending=true }
+        else {
+            // A drawable can be temporarily unavailable while the window
+            // changes spaces or size. Retry without dropping the last input.
+            renderPending=true
+            if !renderScheduled {
+                renderScheduled=true
+                DispatchQueue.main.asyncAfter(deadline:.now()+0.03) { [weak self] in self?.renderIfNeeded() }
+            }
+        }
     }
     private var tool:DrawingTool = .inkBrush
     var ink = NSColor.systemBlue

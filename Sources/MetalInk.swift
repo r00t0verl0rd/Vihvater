@@ -75,7 +75,8 @@ final class MetalInkRenderer {
     private final class Pipelines {
         let device: MTLDevice
         let queue: MTLCommandQueue
-        let stamp: MTLRenderPipelineState
+        let coreStamp: MTLRenderPipelineState
+        let haloStamp: MTLRenderPipelineState
         let commit: MTLRenderPipelineState
         let erase: MTLRenderPipelineState
         let present: MTLRenderPipelineState
@@ -88,8 +89,13 @@ final class MetalInkRenderer {
             guard let url=Bundle.main.url(forResource:"Ink",withExtension:"metal") else {
                 throw CaptureFailure.message("Шейдеры Metal не найдены в приложении.")
             }
-            let source=try String(contentsOf:url,encoding:.utf8)
-            let library=try device.makeLibrary(source:source,options:nil)
+            let library:MTLLibrary
+            if let compiled=Bundle.main.url(forResource:"Ink",withExtension:"metallib") {
+                library=try device.makeLibrary(URL:compiled)
+            } else {
+                let source=try String(contentsOf:url,encoding:.utf8)
+                library=try device.makeLibrary(source:source,options:nil)
+            }
             func pipeline(_ vertex:String,_ fragment:String,_ format:MTLPixelFormat,
                           blend:String = "") throws -> MTLRenderPipelineState {
                 let d=MTLRenderPipelineDescriptor()
@@ -111,7 +117,8 @@ final class MetalInkRenderer {
                 }
                 return try device.makeRenderPipelineState(descriptor:d)
             }
-            stamp=try pipeline("ink_stamp_vertex","ink_stamp_fragment",.rgba8Unorm,blend:"max")
+            coreStamp=try pipeline("ink_stamp_vertex","ink_core_fragment",.r8Unorm,blend:"max")
+            haloStamp=try pipeline("ink_stamp_vertex","ink_halo_fragment",.rg8Unorm,blend:"max")
             commit=try pipeline("ink_full_vertex","ink_commit_fragment",.rgba8Unorm,blend:"over")
             erase=try pipeline("ink_full_vertex","ink_commit_fragment",.rgba8Unorm,blend:"erase")
             present=try pipeline("ink_full_vertex","ink_present_fragment",.bgra8Unorm)
@@ -123,6 +130,7 @@ final class MetalInkRenderer {
     var device:MTLDevice { gpu.device }
     private var ink:MTLTexture?
     private var mask:MTLTexture?
+    private var halo:MTLTexture?
     private var scale:CGFloat=0
     private var rendered:[MetalInkStroke]=[]
     private var maskStroke:MetalInkStroke?
@@ -138,8 +146,8 @@ final class MetalInkRenderer {
         let c=color.usingColorSpace(.sRGB) ?? NSColor.white
         return SIMD4(Float(c.redComponent),Float(c.greenComponent),Float(c.blueComponent),Float(c.alphaComponent))
     }
-    private func texture(_ w:Int,_ h:Int,render:Bool=true) -> MTLTexture? {
-        let d=MTLTextureDescriptor.texture2DDescriptor(pixelFormat:.rgba8Unorm,width:w,height:h,mipmapped:false)
+    private func texture(_ w:Int,_ h:Int,format:MTLPixelFormat = .rgba8Unorm,render:Bool=true) -> MTLTexture? {
+        let d=MTLTextureDescriptor.texture2DDescriptor(pixelFormat:format,width:w,height:h,mipmapped:false)
         d.storageMode = .private
         d.usage=render ? [.renderTarget,.shaderRead] : [.shaderRead]
         return device.makeTexture(descriptor:d)
@@ -155,20 +163,22 @@ final class MetalInkRenderer {
         command.makeRenderCommandEncoder(descriptor:pass(target,clear:true))?.endEncoding()
     }
     private func ensureTextures(width:Int,height:Int,backing:CGFloat,command:MTLCommandBuffer) -> Bool {
-        if let ink=ink,mask != nil,scale == backing,ink.width>=width,ink.height>=height { return true }
+        if let ink=ink,mask != nil,halo != nil,scale == backing,ink.width>=width,ink.height>=height { return true }
         // Block growth avoids churn during board resize. Never downsample
         // the drawable: preserve native Retina coverage.
         let sameScale=scale==backing
         let w=min(16384,max(width,sameScale ? ink?.width ?? 0 : 0))
         let h=min(16384,max(height,sameScale ? ink?.height ?? 0 : 0))
         guard w>=width,h>=height,
-              let next=texture(w,h),let nextMask=texture(w,h) else { return false }
-        ink=next; mask=nextMask; scale=backing
+              let next=texture(w,h),let nextMask=texture(w,h,format:.r8Unorm),
+              let nextHalo=texture(w/2,h/2,format:.rg8Unorm) else { return false }
+        ink=next; mask=nextMask; halo=nextHalo; scale=backing
         rendered.removeAll(keepingCapacity:true)
         patches.removeAll(); patchBytes=0
         maskStroke=nil; maskCount=0
         clearTexture(next,command)
         clearTexture(nextMask,command)
+        clearTexture(nextHalo,command)
         return true
     }
     private func region(for stroke:MetalInkStroke,in target:MTLTexture) -> MTLRegion? {
@@ -182,33 +192,37 @@ final class MetalInkRenderer {
         return MTLRegionMake2D(x,y,right-x,bottom-y)
     }
     private func updateMask(_ stroke:MetalInkStroke,command:MTLCommandBuffer) {
-        guard let mask=mask else { return }
+        guard let mask=mask,let halo=halo else { return }
         let fresh=maskStroke !== stroke
         if fresh { maskStroke=stroke; maskCount=0 }
         guard fresh || maskCount<stroke.segments.count else { return }
-        guard let encoder=command.makeRenderCommandEncoder(descriptor:pass(mask,clear:fresh)) else { return }
-        encoder.setRenderPipelineState(gpu.stamp)
         let power=Float(pow(stroke.effect,0.9))
         let erase=stroke.tool == .eraser
-        var u=StampUniforms(surface:SIMD4(Float(mask.width),Float(mask.height),Float(scale),0),
-                            effect:SIMD4(Float(stroke.ratio),Float(stroke.nearSigma),Float(stroke.farSigma),Float(stroke.padding)),
-                            strength:SIMD4(erase ? power : power*0.70,erase ? 0 : power*0.42,0,0))
-        encoder.setVertexBytes(&u,length:MemoryLayout<StampUniforms>.stride,index:1)
-        encoder.setFragmentBytes(&u,length:MemoryLayout<StampUniforms>.stride,index:1)
-        // setVertexBytes copies the small batch into the command buffer.
-        // No per-event persistent MTLBuffer or full stroke upload.
         let stride=MemoryLayout<MetalInkSegment>.stride
-        stroke.segments.withUnsafeBufferPointer { buffer in
-            guard let base=buffer.baseAddress else { return }
-            var offset=maskCount
-            while offset<buffer.count {
-                let count=min(128,buffer.count-offset)
-                encoder.setVertexBytes(base.advanced(by:offset),length:count*stride,index:0)
-                encoder.drawPrimitives(type:.triangle,vertexStart:0,vertexCount:6,instanceCount:count)
-                offset+=count
+        func stamp(_ target:MTLTexture,scale factor:CGFloat,isHalo:Bool) {
+            guard let encoder=command.makeRenderCommandEncoder(descriptor:pass(target,clear:fresh)) else { return }
+            encoder.setRenderPipelineState(isHalo ? gpu.haloStamp : gpu.coreStamp)
+            var u=StampUniforms(surface:SIMD4(Float(target.width),Float(target.height),Float(factor),0),
+                effect:SIMD4(Float(stroke.ratio),Float(stroke.nearSigma),Float(stroke.farSigma),isHalo ? Float(stroke.padding) : 0),
+                strength:SIMD4(erase ? power : power*0.70,erase ? 0 : power*0.42,0,0))
+            encoder.setVertexBytes(&u,length:MemoryLayout<StampUniforms>.stride,index:1)
+            encoder.setFragmentBytes(&u,length:MemoryLayout<StampUniforms>.stride,index:1)
+            stroke.segments.withUnsafeBufferPointer { buffer in
+                guard let base=buffer.baseAddress else { return }
+                var offset=maskCount
+                while offset<buffer.count {
+                    let count=min(128,buffer.count-offset)
+                    encoder.setVertexBytes(base.advanced(by:offset),length:count*stride,index:0)
+                    encoder.drawPrimitives(type:.triangle,vertexStart:0,vertexCount:6,instanceCount:count)
+                    offset+=count
+                }
             }
+            encoder.endEncoding()
         }
-        encoder.endEncoding()
+        // Native-resolution R8 core, half-resolution RG8 soft halo.
+        // Broad glow shades one quarter as many pixels; edges stay crisp.
+        stamp(mask,scale:scale,isHalo:false)
+        if stroke.effect>0 { stamp(halo,scale:scale/2,isHalo:true) }
         maskCount=stroke.segments.count
     }
     private func savePatch(_ stroke:MetalInkStroke,region:MTLRegion,command:MTLCommandBuffer) {
@@ -226,15 +240,16 @@ final class MetalInkRenderer {
         patches.append(patch); patchBytes+=patch.bytes
     }
     private func commitStroke(_ stroke:MetalInkStroke,command:MTLCommandBuffer) {
-        guard let ink=ink,let mask=mask else { return }
+        guard let ink=ink,let mask=mask,let halo=halo else { return }
         if let rect=region(for:stroke,in:ink) {
             updateMask(stroke,command:command)
             savePatch(stroke,region:rect,command:command)
             if let encoder=command.makeRenderCommandEncoder(descriptor:pass(ink,clear:false)) {
                 encoder.setRenderPipelineState(stroke.tool == .eraser ? gpu.erase : gpu.commit)
                 encoder.setScissorRect(MTLScissorRect(x:rect.origin.x,y:rect.origin.y,width:rect.size.width,height:rect.size.height))
-                var u=CompositeUniforms(color:stroke.color,paper:.zero,flags:.zero)
+                var u=CompositeUniforms(color:stroke.color,paper:.zero,flags:SIMD4(0,0,0,stroke.effect>0 ? 1:0))
                 encoder.setFragmentTexture(mask,index:0)
+                encoder.setFragmentTexture(halo,index:1)
                 encoder.setFragmentBytes(&u,length:MemoryLayout<CompositeUniforms>.stride,index:0)
                 encoder.drawPrimitives(type:.triangle,vertexStart:0,vertexCount:3)
                 encoder.endEncoding()
@@ -258,6 +273,12 @@ final class MetalInkRenderer {
         var common=min(rendered.count,strokes.count)
         // Histories are prefix stacks with unique stroke identities.
         while common>0 && rendered[common-1] !== strokes[common-1] { common-=1 }
+        if common==0 && rendered.count>1 {
+            // New branch after clearing: discard old pixels once.
+            clearTexture(ink,command)
+            rendered.removeAll(keepingCapacity:true)
+            patches.removeAll(); patchBytes=0
+        }
         while rendered.count>common {
             if !restoreLast(command:command) {
                 // Older actions can outlive the bounded GPU history.
@@ -283,8 +304,8 @@ final class MetalInkRenderer {
         let roundedWidth=min(16384,((width+255)/256)*256)
         let roundedHeight=min(16384,((height+255)/256)*256)
         guard ensureTextures(width:roundedWidth,height:roundedHeight,backing:backing,command:command),
-              let ink=ink,let mask=mask else { return false }
-        if !hiddenHistory { reconcile(strokes,command:command) }
+              let ink=ink,let mask=mask,let halo=halo else { return false }
+        reconcile(strokes,command:command)
         if let active=active { updateMask(active,command:command) }
         let d=pass(drawable.texture,clear:true)
         guard let encoder=command.makeRenderCommandEncoder(descriptor:d) else { return false }
@@ -292,8 +313,9 @@ final class MetalInkRenderer {
         let background=Self.rgba(paper ?? NSColor.black.withAlphaComponent(0.01))
         var u=CompositeUniforms(color:active?.color ?? .zero,
             paper:SIMD4(background.x*background.w,background.y*background.w,background.z*background.w,background.w),
-            flags:SIMD4(hiddenHistory ? 0:1,active == nil ? 0:1,active?.tool == .eraser ? 1:0,0))
+            flags:SIMD4(hiddenHistory ? 0:1,active == nil ? 0:1,active?.tool == .eraser ? 1:0,(active?.effect ?? 0)>0 ? 1:0))
         encoder.setFragmentTexture(ink,index:0); encoder.setFragmentTexture(mask,index:1)
+        encoder.setFragmentTexture(halo,index:2)
         encoder.setFragmentBytes(&u,length:MemoryLayout<CompositeUniforms>.stride,index:0)
         encoder.drawPrimitives(type:.triangle,vertexStart:0,vertexCount:3)
         if geometry {
@@ -304,7 +326,12 @@ final class MetalInkRenderer {
         }
         encoder.endEncoding()
         command.present(drawable)
-        command.addCompletedHandler { _ in completed() }
+        command.addCompletedHandler { buffer in
+            if buffer.status == .error {
+                NSLog("Vihvater Metal command failed: %@",buffer.error?.localizedDescription ?? "unknown error")
+            }
+            completed()
+        }
         command.commit()
         return true
     }

@@ -523,7 +523,7 @@ final class App: NSObject, NSApplicationDelegate, NSWindowDelegate, NSPopoverDel
         view.onSelect = { [weak self] rect in
             guard let self = self else { return }
             self.selector?.orderOut(nil); self.selector = nil
-            if let rect = rect { self.openCanvas(on: screen, rect: rect); completion(true) }
+            if let rect = rect { completion(self.openCanvas(on:screen,rect:rect)) }
             else { if self.toolbar == nil { self.createToolbar(screen: screen) }; self.toolbar?.orderFrontRegardless(); completion(false) }
         }
         selector = panel; panel.makeKeyAndOrderFront(nil); panel.makeFirstResponder(view)
@@ -537,7 +537,8 @@ final class App: NSObject, NSApplicationDelegate, NSWindowDelegate, NSPopoverDel
         let height = savedH > 0 ? savedH : width * 9 / 16
         return CGSize(width: min(maxW, max(240, width)), height: min(maxH, max(160, height)))
     }
-    func openCanvas(on screen: NSScreen, rect: CGRect?) {
+    @discardableResult
+    func openCanvas(on screen: NSScreen, rect: CGRect?) -> Bool {
         let board = isBoard
         region = rect
         var frame = screen.frame
@@ -569,8 +570,11 @@ final class App: NSObject, NSApplicationDelegate, NSWindowDelegate, NSPopoverDel
         do {
             view=InkView(frame:CGRect(origin:.zero,size:frame.size),renderer:try MetalInkRenderer())
         } catch {
+            region=nil
             alert(error)
-            return
+            if toolbar == nil { createToolbar(screen:screen) }
+            toolbar?.orderFrontRegardless()
+            return false
         }
         view.autoresizingMask = [.width,.height]; view.paper = board ? boardPaper : nil
         currentTool = board ? .inkBrush : .cursor
@@ -594,6 +598,7 @@ final class App: NSObject, NSApplicationDelegate, NSWindowDelegate, NSPopoverDel
         toolbar?.orderOut(nil)
         createToolbar(screen: screen)
         if rect != nil { createRegionBorder(frame: frame, screen: screen) }
+        return true
     }
     private func createRegionBorder(frame: CGRect, screen: NSScreen) {
         regionBorder?.orderOut(nil)
@@ -1152,7 +1157,7 @@ final class App: NSObject, NSApplicationDelegate, NSWindowDelegate, NSPopoverDel
                 return
             }
             // Lazy full-screen overlay: no separate layer button needed.
-            openCanvas(on:screen,rect:nil)
+            guard openCanvas(on:screen,rect:nil) else { sender.selectedSegment=currentTool.rawValue; return }
         }
         chooseTool(selected)
         if selected != .cursor {
@@ -1229,7 +1234,7 @@ final class App: NSObject, NSApplicationDelegate, NSWindowDelegate, NSPopoverDel
         if canvas == nil && mode.indexOfSelectedItem == 1 {
             selectRegion(on: screen) { [weak self] ok in if ok { self?.chooseFileAndStart() } }
         } else {
-            if canvas == nil { openCanvas(on: screen, rect: nil) }
+            if canvas == nil && !openCanvas(on:screen,rect:nil) { return }
             if isBoard { canvas?.makeKeyAndOrderFront(nil); toolbar?.orderFrontRegardless() }
             syncCanvasControls()
             chooseFileAndStart()

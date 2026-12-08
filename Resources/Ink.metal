@@ -37,8 +37,7 @@ static float falloff(float distance,float sigma,float strength) {
     // Smoothly reach zero at the finite support radius.
     return exp(-0.5*x*x)*(1.0-smoothstep(3.0,4.0,x))*strength;
 }
-fragment float4 ink_stamp_fragment(StampVertex in [[stage_in]],
-                                   constant StampUniforms &u [[buffer(1)]]) {
+static float nibDistance(StampVertex in,constant StampUniforms &u) {
     float ratio=u.effect.x;
     float2 p=in.position.xy/u.surface.z;
     float2 pa=nibMetric(p-in.a.xy,ratio);
@@ -60,12 +59,18 @@ fragment float4 ink_stamp_fragment(StampVertex in [[stage_in]],
     float radial=length(delta);
     float2 normal=radial>0.0001?delta/radial:float2(1,0);
     float gradient=length(float2(normal.x,normal.y/ratio));
-    float distance=(radial-mix(in.a.z,in.b.z,t))/max(1.0,gradient);
+    return (radial-mix(in.a.z,in.b.z,t))/max(1.0,gradient);
+}
+fragment float4 ink_core_fragment(StampVertex in [[stage_in]],
+                                  constant StampUniforms &u [[buffer(1)]]) {
     float aa=0.5/u.surface.z;
-    float core=1.0-smoothstep(-aa,aa,distance);
-    float near=falloff(distance,u.effect.y,u.strength.x);
-    float far=falloff(distance,u.effect.z,u.strength.y);
-    return float4(core,near,far,0);
+    return float4(1.0-smoothstep(-aa,aa,nibDistance(in,u)),0,0,0);
+}
+fragment float4 ink_halo_fragment(StampVertex in [[stage_in]],
+                                  constant StampUniforms &u [[buffer(1)]]) {
+    float distance=nibDistance(in,u);
+    return float4(falloff(distance,u.effect.y,u.strength.x),
+                  falloff(distance,u.effect.z,u.strength.y),0,0);
 }
 struct FullVertex { float4 position [[position]]; };
 vertex FullVertex ink_full_vertex(uint vid [[vertex_id]]) {
@@ -73,36 +78,37 @@ vertex FullVertex ink_full_vertex(uint vid [[vertex_id]]) {
     return {float4(p[vid],0,1)};
 }
 struct CompositeUniforms { float4 color; float4 paper; float4 flags; };
-static float4 strokeSource(float4 m,float4 color) {
-    float a=(1.0-(1.0-m.r)*(1.0-m.g)*(1.0-m.b))*color.a;
-    return float4(color.rgb*a,a);
+static float4 strokeSource(float2 pixel,texture2d<float,access::read> core,
+                           texture2d<float,access::sample> halo,
+                           constant CompositeUniforms &u) {
+    float coverage=core.read(uint2(pixel)).r;
+    if (u.flags.w>0.5) {
+        constexpr sampler linearSampler(coord::normalized,address::clamp_to_edge,filter::linear);
+        float2 uv=pixel/float2(core.get_width(),core.get_height());
+        float2 glow=halo.sample(linearSampler,uv).rg;
+        coverage=1.0-(1.0-coverage)*(1.0-glow.x)*(1.0-glow.y);
+    }
+    float a=coverage*u.color.a;
+    return float4(u.color.rgb*a,a);
 }
 fragment float4 ink_commit_fragment(FullVertex in [[stage_in]],
-                                   texture2d<float,access::read> mask [[texture(0)]],
+                                   texture2d<float,access::read> core [[texture(0)]],
+                                   texture2d<float,access::sample> halo [[texture(1)]],
                                    constant CompositeUniforms &u [[buffer(0)]]) {
-    return strokeSource(mask.read(uint2(in.position.xy)),u.color);
+    return strokeSource(in.position.xy,core,halo,u);
 }
 fragment float4 ink_present_fragment(FullVertex in [[stage_in]],
                                     texture2d<float,access::read> ink [[texture(0)]],
-                                    texture2d<float,access::read> mask [[texture(1)]],
+                                    texture2d<float,access::read> core [[texture(1)]],
+                                    texture2d<float,access::sample> halo [[texture(2)]],
                                     constant CompositeUniforms &u [[buffer(0)]]) {
     uint2 xy=uint2(in.position.xy);
     float4 base=u.flags.x>0.5?ink.read(xy):float4(0);
     if(u.flags.y>0.5) {
-        float4 src=strokeSource(mask.read(xy),u.color);
+        float4 src=strokeSource(in.position.xy,core,halo,u);
         base=u.flags.z>0.5?base*(1.0-src.a):src+base*(1.0-src.a);
     }
-    float4 result=base+u.paper*(1.0-base.a);
-    // Geometry handles are also rendered on GPU. No CPU canvas overlay.
-    if(u.flags.w>0.0) {
-        float scale=u.flags.w;
-        float2 size=float2(ink.get_width(),ink.get_height());
-        // The visible viewport can be smaller than the retained texture.
-        // Its actual dimensions are passed separately in the paper uniform
-        // only through a dedicated geometry pass below, not inferred here.
-        (void)scale; (void)size;
-    }
-    return result;
+    return base+u.paper*(1.0-base.a);
 }
 struct GeometryUniforms { float4 viewport; };
 fragment float4 ink_geometry_fragment(FullVertex in [[stage_in]],
