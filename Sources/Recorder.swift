@@ -15,6 +15,7 @@ enum CaptureFailure: LocalizedError {
 // mutates the writer; no polling loop or frame copying in the capture path.
 final class Recorder: NSObject, SCStreamOutput, SCStreamDelegate, AVCaptureAudioDataOutputSampleBufferDelegate {
     private let queue = DispatchQueue(label: "local.vihvater.media", qos: .userInitiated)
+    private let sessionQueue = DispatchQueue(label: "local.vihvater.microphone")
     private var stream: SCStream?
     private var mic: AVCaptureSession?
     private var writer: AVAssetWriter?
@@ -90,7 +91,7 @@ final class Recorder: NSObject, SCStreamOutput, SCStreamDelegate, AVCaptureAudio
             try await sc.startCapture()
             if let session = session {
                 await withCheckedContinuation { (c: CheckedContinuation<Void, Never>) in
-                    queue.async { session.startRunning(); c.resume() }
+                    sessionQueue.async { session.startRunning(); c.resume() }
                 }
             }
         } catch {
@@ -159,9 +160,14 @@ final class Recorder: NSObject, SCStreamOutput, SCStreamDelegate, AVCaptureAudio
         }
         let stopTime = CMClockGetTime(CMClockGetHostTimeClock())
         try? await sc?.stopCapture()
+        let session = queue.sync { mic }
+        if let session = session {
+            await withCheckedContinuation { (c: CheckedContinuation<Void, Never>) in
+                sessionQueue.async { session.stopRunning(); c.resume() }
+            }
+        }
         try await withCheckedThrowingContinuation { (c: CheckedContinuation<Void, Error>) in
             queue.async {
-                self.mic?.stopRunning()
                 guard let w = self.writer, self.lastVideoPTS != nil else {
                     self.writer?.cancelWriting()
                     if let url = self.target { try? FileManager.default.removeItem(at: url) }
