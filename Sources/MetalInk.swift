@@ -655,13 +655,21 @@ final class MetalInkRenderer {
         try check(last?.x==195 && last?.y==105 && last?.z==1,"endpoint and pressure")
         let standard=CalligraphySettings.standard
         var soft=standard; soft.sensitivity=0
-        try check(standard.pressureRadius(width:20,pressure:0.25,speed:0)>
-                  soft.pressureRadius(width:20,pressure:0.25,speed:0),"pressure sensitivity")
+        let highResponse=standard.pressureRadius(width:20,pressure:0.25,speed:0)
+        let lowResponse=soft.pressureRadius(width:20,pressure:0.25,speed:0)
+        try check(highResponse > lowResponse,"pressure sensitivity")
         var untapered=standard; untapered.taper=0
         try check(abs(standard.taperFactor(0)-0.24)<0.00001 && untapered.taperFactor(0)==1,"adjustable taper")
         var upright=standard; upright.angle=90
         let tilted=MetalInkStroke(color:.white,tool:.inkBrush,width:12,bend:1,effect:0,pressureAllowed:true,calligraphy:upright)
         try check(abs(tilted.orientation.x)<0.00001 && abs(tilted.orientation.y-1)<0.00001,"nib orientation")
+        for (x,radius) in [(20.0,2.0),(70.0,3.0),(120.0,5.0),(170.0,6.0)] {
+            tilted.samples.append(MetalInkSample(point:CGPoint(x:x,y:150),radius:CGFloat(radius)))
+            tilted.rebuildTail()
+        }
+        tilted.rebuildTail(finished:true)
+        try check(tilted.stable.allSatisfy { $0.a.z >= 2 && $0.b.z <= 6 && $0.b.z >= $0.a.z },
+                  "monotone radius interpolation")
         let g=Gaussian(near:5,far:16,scale:1)
         let near=g.weights.x+2*g.taps.reduce(Float(0)) { $0+$1.y }
         let far=g.weights.y+2*g.taps.reduce(Float(0)) { $0+$1.w }

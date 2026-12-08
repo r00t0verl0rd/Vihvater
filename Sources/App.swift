@@ -490,10 +490,12 @@ final class App: NSObject, NSApplicationDelegate, NSWindowDelegate, NSPopoverDel
     }
     private func applyPenSettings() {
         ink?.calligraphy=calligraphy
-        defaults.set(Double(calligraphy.angle),forKey:"penAngle")
-        defaults.set(Double(calligraphy.sensitivity),forKey:"penSensitivity")
-        defaults.set(Double(calligraphy.minimumWidth),forKey:"penMinimumWidth")
-        defaults.set(Double(calligraphy.taper),forKey:"penTaper")
+        for (key,value) in [("penAngle",calligraphy.angle),("penSensitivity",calligraphy.sensitivity),
+                            ("penMinimumWidth",calligraphy.minimumWidth),("penTaper",calligraphy.taper)] {
+            if defaults.object(forKey:key)==nil || defaults.double(forKey:key) != Double(value) {
+                defaults.set(Double(value),forKey:key)
+            }
+        }
         syncPenSettings()
     }
     @objc private func penSettingChanged(_ sender:NSSlider) {
