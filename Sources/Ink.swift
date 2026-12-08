@@ -650,14 +650,14 @@ final class InkView: NSView {
                 }
             } else {
                 drawCompletedInk(image,in:ctx)
-                if let active = active { render(active,ctx) }
+                if let active = active { render(active,ctx,preview:true) }
             }
         } else if !strokes.isEmpty || active != nil {
             ctx.beginTransparencyLayer(auxiliaryInfo:nil)
             for stroke in strokes where stroke.bounds.insetBy(dx:-2,dy:-2).intersects(dirtyRect) {
                 render(stroke,ctx)
             }
-            if let active = active { render(active,ctx) }
+            if let active = active { render(active,ctx,preview:true) }
             ctx.endTransparencyLayer()
         }
         ctx.restoreGState()
@@ -681,11 +681,16 @@ final class InkView: NSView {
     // Compute the full falloff in a padded bitmap, not in the clipped
     // transparency layer of an AppKit dirty rect. Limit work to the visible
     // clip plus a halo margin and cap the temporary allocation.
-    private func effectImage(_ stroke: Stroke,clip: CGRect,backingScale:CGFloat) -> (CGImage,CGRect)? {
+    private func effectImage(_ stroke: Stroke,clip: CGRect,backingScale:CGFloat,preview:Bool = false) -> (CGImage,CGRect)? {
         let padding = stroke.glowPadding
         let rect = stroke.bounds.intersection(clip.insetBy(dx:-padding,dy:-padding)).integral
         guard !rect.isNull,!rect.isEmpty,rect.width.isFinite,rect.height.isFinite else { return nil }
-        let scale = min(backingScale,sqrt(CGFloat(3_140_000)/(rect.width*rect.height)))
+        // Blur is low-frequency: a smaller live surface is sufficient for
+        // wide luminous strokes. Final cached ink uses the normal budget.
+        let broadPreview = preview && stroke.tool == .inkBrush && stroke.farBlur >= 24
+        let limit: CGFloat = broadPreview ? 700_000 : 3_140_000
+        let preferred = broadPreview ? min(backingScale,0.75) : backingScale
+        let scale = min(preferred,sqrt(limit/(rect.width*rect.height)))
         guard scale > 0 else { return nil }
         let w = max(1,Int(ceil(rect.width*scale)))
         let h = max(1,Int(ceil(rect.height*scale)))
@@ -716,7 +721,7 @@ final class InkView: NSView {
         guard let image = bitmap.makeImage() else { return nil }
         return (image,CGRect(x:rect.minX,y:rect.minY,width:CGFloat(w)/scale,height:CGFloat(h)/scale))
     }
-    private func render(_ stroke: Stroke, _ ctx: CGContext) {
+    private func render(_ stroke: Stroke, _ ctx: CGContext,preview:Bool = false) {
         ctx.saveGState()
         defer { ctx.restoreGState() }
         let erasing = stroke.tool == .eraser
@@ -740,7 +745,7 @@ final class InkView: NSView {
             return
         }
         let pixelScale = max(1,abs(ctx.convertToDeviceSpace(CGSize(width:1,height:0)).width))
-        if stroke.glow > 0,let (image,rect) = effectImage(stroke,clip:ctx.boundingBoxOfClipPath,backingScale:pixelScale) {
+        if stroke.glow > 0,let (image,rect) = effectImage(stroke,clip:ctx.boundingBoxOfClipPath,backingScale:pixelScale,preview:preview) {
             // Composite the mask and core once at the requested opacity.
             // Keep the vector core sharp at Retina resolution.
             ctx.setBlendMode(.normal)
@@ -1029,6 +1034,8 @@ final class InkView: NSView {
             stroke.tail = CGMutablePath(); stroke.tailBounds = .null
         }
         stroke.samples.removeAll(keepingCapacity:false)
+        // Refresh the complete halo once when the live approximation ends.
+        if stroke.tool == .inkBrush && stroke.glow > 0 && stroke.farBlur >= 24 { invalidate(stroke.bounds) }
         strokes.append(stroke); active = nil
         if !undone.isEmpty {
             undone.removeAll()

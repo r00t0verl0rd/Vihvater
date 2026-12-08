@@ -14,12 +14,13 @@ enum CaptureFailure: LocalizedError {
 // HEVC coding efficiency controls, separate from the average bitrate.
 // Fast preserves the existing low-latency, low-overhead recording mode.
 enum VideoCompression: Int, CaseIterable {
-    case fast, balanced, strong
+    case fast, balanced, strong, uncompressed
     var title: String {
         switch self {
         case .fast: return "Быстрое"
         case .balanced: return "Сбалансированное"
         case .strong: return "Сильное"
+        case .uncompressed: return "Без сжатия"
         }
     }
     var keyFrameSeconds: Int {
@@ -27,9 +28,11 @@ enum VideoCompression: Int, CaseIterable {
         case .fast: return 2
         case .balanced: return 4
         case .strong: return 8
+        case .uncompressed: return 0
         }
     }
-    var allowFrameReordering: Bool { self != .fast }
+    var allowFrameReordering: Bool { self == .balanced || self == .strong }
+    var isUncompressed: Bool { self == .uncompressed }
 }
 
 // The stream and microphone callbacks share one serial queue. Only that queue
@@ -59,28 +62,37 @@ final class Recorder: NSObject, SCStreamOutput, SCStreamDelegate, AVCaptureAudio
     private var gain: Float = 1
 
     func start(filter: SCContentFilter, configuration: SCStreamConfiguration,
-               bitrate: Int, fps: Int, compression: VideoCompression,
+               bitrate: Int?, fps: Int, compression: VideoCompression,
                microphone: AVCaptureDevice?, gainDB: Double, url: URL) async throws {
-        let w = try AVAssetWriter(outputURL: url, fileType: .mp4)
-        w.shouldOptimizeForNetworkUse = true
-        let settings: [String: Any] = [
-            AVVideoCodecKey: AVVideoCodecType.hevc,
-            AVVideoWidthKey: configuration.width,
-            AVVideoHeightKey: configuration.height,
-            AVVideoEncoderSpecificationKey: [
-                kVTVideoEncoderSpecification_EnableHardwareAcceleratedVideoEncoder as String: true
-            ],
-            AVVideoCompressionPropertiesKey: [
-                AVVideoAverageBitRateKey: bitrate,
-                AVVideoExpectedSourceFrameRateKey: fps,
-                AVVideoMaxKeyFrameIntervalKey: fps * compression.keyFrameSeconds,
-                AVVideoAllowFrameReorderingKey: compression.allowFrameReordering
+        let w = try AVAssetWriter(outputURL:url,fileType:compression.isUncompressed ? .mov : .mp4)
+        w.shouldOptimizeForNetworkUse = !compression.isUncompressed
+        let v: AVAssetWriterInput
+        if compression.isUncompressed {
+            // Raw BGRA samples pass straight into a QuickTime track.
+            // MP4 does not support this general uncompressed passthrough.
+            v = AVAssetWriterInput(mediaType:.video,outputSettings:nil)
+        } else {
+            var properties: [String:Any] = [
+                AVVideoExpectedSourceFrameRateKey:fps,
+                AVVideoMaxKeyFrameIntervalKey:fps*compression.keyFrameSeconds,
+                AVVideoAllowFrameReorderingKey:compression.allowFrameReordering
             ]
-        ]
-        guard w.canApply(outputSettings: settings, forMediaType: .video) else {
-            throw CaptureFailure.message("HEVC недоступен для выбранных параметров.")
+            // Auto delegates rate control to the platform HEVC encoder.
+            if let bitrate = bitrate { properties[AVVideoAverageBitRateKey] = bitrate }
+            let settings: [String:Any] = [
+                AVVideoCodecKey:AVVideoCodecType.hevc,
+                AVVideoWidthKey:configuration.width,
+                AVVideoHeightKey:configuration.height,
+                AVVideoEncoderSpecificationKey:[
+                    kVTVideoEncoderSpecification_EnableHardwareAcceleratedVideoEncoder as String:true
+                ],
+                AVVideoCompressionPropertiesKey:properties
+            ]
+            guard w.canApply(outputSettings:settings,forMediaType:.video) else {
+                throw CaptureFailure.message("HEVC недоступен для выбранных параметров.")
+            }
+            v = AVAssetWriterInput(mediaType:.video,outputSettings:settings)
         }
-        let v = AVAssetWriterInput(mediaType: .video, outputSettings: settings)
         v.expectsMediaDataInRealTime = true
         guard w.canAdd(v) else { throw CaptureFailure.message("Не удалось создать видеодорожку.") }
         w.add(v)
@@ -113,7 +125,7 @@ final class Recorder: NSObject, SCStreamOutput, SCStreamDelegate, AVCaptureAudio
         }
         let sc = SCStream(filter: filter, configuration: configuration, delegate: self)
         try sc.addStreamOutput(self, type: .screen, sampleHandlerQueue: queue)
-        guard w.startWriting() else { throw w.error ?? CaptureFailure.message("Ошибка создания MP4.") }
+        guard w.startWriting() else { throw w.error ?? CaptureFailure.message("Ошибка создания видеофайла.") }
         queue.sync {
             writer = w; video = v; audio = a; stream = sc; mic = session; target = url
             gain = Float(pow(10, max(0, min(18, gainDB)) / 20))
@@ -250,7 +262,7 @@ final class Recorder: NSObject, SCStreamOutput, SCStreamDelegate, AVCaptureAudio
                             if let failure = failure { c.resume(throwing: failure) }
                             else { c.resume() }
                         } else {
-                            c.resume(throwing: completedWriter.error ?? CaptureFailure.message("Не удалось завершить MP4."))
+                            c.resume(throwing: completedWriter.error ?? CaptureFailure.message("Не удалось завершить видеофайл."))
                         }
                     }
                 }
