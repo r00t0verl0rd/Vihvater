@@ -383,14 +383,149 @@ final class InkView: NSView {
     private var cachedInkExtent = CGSize.zero
     private var cachedInkCount = 0
     private var cachedBackingScale: CGFloat = 0
+
+    // A compact before/after patch for the last actions, not a full canvas
+    // snapshot. Each patch is independent of the main bitmap's storage.
+    // Undo and redo swap the patch with the currently visible pixels.
+    private struct HistoryPatch {
+        let stroke: Stroke
+        let pixels: CGRect
+        let image: CGImage
+        let before: Bool
+        var bytes: Int { image.bytesPerRow*image.height }
+    }
+    private var historyPatches:[HistoryPatch] = []
+    private var historyBytes = 0
+    private let historyBudget = 32*1024*1024
+    private func removePatch(at index:Int) -> HistoryPatch {
+        let patch = historyPatches.remove(at:index)
+        historyBytes -= patch.bytes
+        return patch
+    }
+    private func storePatch(_ patch:HistoryPatch) {
+        if let index = historyPatches.firstIndex(where:{ $0.stroke === patch.stroke }) {
+            _ = removePatch(at:index)
+        }
+        guard patch.bytes <= historyBudget else { return }
+        while !historyPatches.isEmpty &&
+              (historyBytes+patch.bytes > historyBudget || historyPatches.count >= 80) {
+            _ = removePatch(at:0)
+        }
+        historyPatches.append(patch)
+        historyBytes += patch.bytes
+    }
+    private func takePatch(for stroke:Stroke,before:Bool) -> HistoryPatch? {
+        guard let index = historyPatches.lastIndex(where:{ $0.stroke === stroke && $0.before == before }) else {
+            return nil
+        }
+        return removePatch(at:index)
+    }
+    private func discardRedoPatches() {
+        // A new stroke invalidates only the redo branch, not undo history.
+        for index in historyPatches.indices.reversed() where !historyPatches[index].before {
+            _ = removePatch(at:index)
+        }
+    }
     private func discardInkCache() {
         cachedInkImage = nil
         cachedInkContext = nil
         cachedInkCount = 0
         cachedInkExtent = .zero
+        historyPatches.removeAll()
+        historyBytes = 0
+    }
+
+    private func pixelRect(for stroke:Stroke,in bitmap:CGContext) -> CGRect {
+        let scale = CGFloat(bitmap.width)/cachedInkExtent.width
+        let rect = stroke.bounds.insetBy(dx:-4,dy:-4)
+        guard !rect.isNull,!rect.isEmpty else { return .null }
+        let pixels = CGRect(x:rect.minX*scale,y:rect.minY*scale,
+                            width:rect.width*scale,height:rect.height*scale).integral
+        return pixels.intersection(CGRect(x:0,y:0,width:bitmap.width,height:bitmap.height))
+    }
+    private func logicalRect(_ pixels:CGRect,in bitmap:CGContext) -> CGRect {
+        let scale = CGFloat(bitmap.width)/cachedInkExtent.width
+        return CGRect(x:pixels.minX/scale,y:pixels.minY/scale,
+                      width:pixels.width/scale,height:pixels.height/scale)
+    }
+    private func capturePatch(for stroke:Stroke,pixels:CGRect,before:Bool,in bitmap:CGContext) -> HistoryPatch? {
+        guard !pixels.isNull,!pixels.isEmpty else { return nil }
+        let w = Int(pixels.width),h = Int(pixels.height)
+        guard w > 0,h > 0,w <= historyBudget/4/h else { return nil }
+        // CGImage.cropping alone may retain the entire source bitmap.
+        // Copy only the affected pixels into a dedicated, bounded image.
+        guard let source = cachedInkImage ?? bitmap.makeImage(),
+              let crop = source.cropping(to:pixels),
+              let copy = CGContext(data:nil,width:w,height:h,bitsPerComponent:8,bytesPerRow:0,
+                  space:bitmap.colorSpace ?? CGColorSpaceCreateDeviceRGB(),
+                  bitmapInfo:CGImageAlphaInfo.premultipliedLast.rawValue) else { return nil }
+        copy.setBlendMode(.copy)
+        copy.interpolationQuality = .none
+        copy.draw(crop,in:CGRect(x:0,y:0,width:w,height:h))
+        guard let image = copy.makeImage() else { return nil }
+        return HistoryPatch(stroke:stroke,pixels:pixels,image:image,before:before)
+    }
+    private func restorePatch(_ patch:HistoryPatch,in bitmap:CGContext) {
+        let rect = logicalRect(patch.pixels,in:bitmap)
+        bitmap.saveGState()
+        bitmap.clip(to:rect)
+        bitmap.setBlendMode(.copy)
+        bitmap.interpolationQuality = .none
+        bitmap.translateBy(x:rect.minX,y:rect.maxY)
+        bitmap.scaleBy(x:1,y:-1)
+        bitmap.draw(patch.image,in:CGRect(origin:.zero,size:rect.size))
+        bitmap.restoreGState()
+    }
+    private func appendCachedStroke(_ stroke:Stroke,in bitmap:CGContext) {
+        let pixels = pixelRect(for:stroke,in:bitmap)
+        let patch = capturePatch(for:stroke,pixels:pixels,before:true,in:bitmap)
+        cachedInkImage = nil
+        if let patch = patch { storePatch(patch) }
+        if !pixels.isNull,!pixels.isEmpty { render(stroke,bitmap) }
+        cachedInkCount += 1
+    }
+    private func undoCachedStroke(_ stroke:Stroke) {
+        // The vector history has already removed this stroke. If it has
+        // not yet been painted, there is nothing to undo in the bitmap.
+        guard let bitmap = cachedInkContext,cachedInkCount == strokes.count+1 else { return }
+        let pixels = pixelRect(for:stroke,in:bitmap)
+        if let before = takePatch(for:stroke,before:true) {
+            let after = capturePatch(for:stroke,pixels:before.pixels,before:false,in:bitmap)
+            cachedInkImage = nil
+            restorePatch(before,in:bitmap)
+            if let after = after { storePatch(after) }
+        } else if !pixels.isNull,!pixels.isEmpty {
+            // Evicted history: recomposite only the affected rectangle,
+            // not the entire drawing. Offscreen glow generation already
+            // includes the required margin beyond the clip.
+            cachedInkImage = nil
+            let rect = logicalRect(pixels,in:bitmap)
+            bitmap.saveGState()
+            bitmap.clip(to:rect)
+            bitmap.clear(rect)
+            for earlier in strokes where earlier.bounds.insetBy(dx:-2,dy:-2).intersects(rect) {
+                render(earlier,bitmap)
+            }
+            bitmap.restoreGState()
+        }
+        cachedInkCount -= 1
+    }
+    private func redoCachedStroke(_ stroke:Stroke) {
+        guard let bitmap = cachedInkContext,cachedInkCount == strokes.count-1 else { return }
+        if let after = takePatch(for:stroke,before:false) {
+            let before = capturePatch(for:stroke,pixels:after.pixels,before:true,in:bitmap)
+            cachedInkImage = nil
+            restorePatch(after,in:bitmap)
+            if let before = before { storePatch(before) }
+            cachedInkCount += 1
+        } else {
+            appendCachedStroke(stroke,in:bitmap)
+        }
     }
     private func completedInkImage() -> CGImage? {
-        guard !strokes.isEmpty else { discardInkCache(); return nil }
+        // Clear/restore can retain the finished bitmap without displaying
+        // it. Keep an empty cache after undoing the last stroke for redo.
+        guard !strokes.isEmpty else { return nil }
         let backing = window?.backingScaleFactor ?? 1
         if cachedInkCount > strokes.count || cachedBackingScale != backing ||
             bounds.width > cachedInkExtent.width || bounds.height > cachedInkExtent.height {
@@ -418,11 +553,11 @@ final class InkView: NSView {
         }
         guard let bitmap = cachedInkContext else { return nil }
         if cachedInkCount < strokes.count {
-            cachedInkImage = nil
-            for index in cachedInkCount..<strokes.count { render(strokes[index],bitmap) }
-            cachedInkCount = strokes.count
-            cachedInkImage = bitmap.makeImage()
+            for index in cachedInkCount..<strokes.count {
+                appendCachedStroke(strokes[index],in:bitmap)
+            }
         }
+        if cachedInkImage == nil { cachedInkImage = bitmap.makeImage() }
         return cachedInkImage
     }
     private func drawCompletedInk(_ image: CGImage,in ctx: CGContext) {
@@ -662,9 +797,9 @@ final class InkView: NSView {
             return
         }
         guard tool != .cursor else { return }
-        cleared = nil
-        window?.makeKey()
-        window?.makeFirstResponder(self)
+        if cleared != nil { discardInkCache(); cleared = nil }
+        if window?.isKeyWindow != true { window?.makeKey() }
+        if window?.firstResponder !== self { window?.makeFirstResponder(self) }
         pointerEvent(event)
         let p = convert(event.locationInWindow,from:nil)
         let strokeColor = tool == .eraser ? NSColor.black.withAlphaComponent(eraserOpacity) : ink
@@ -757,20 +892,30 @@ final class InkView: NSView {
             stroke.tail = CGMutablePath(); stroke.tailBounds = .null
         }
         stroke.samples.removeAll(keepingCapacity:false)
-        strokes.append(stroke); active = nil; undone.removeAll()
+        strokes.append(stroke); active = nil
+        if !undone.isEmpty {
+            undone.removeAll()
+            discardRedoPatches()
+        }
         onHistoryChange?()
     }
     func undoStroke() {
         guard active == nil else { return }
         if canRestoreClear { clear(); return }
         if let s = strokes.popLast() {
-            undone.append(s); discardInkCache(); invalidate(s.bounds); onHistoryChange?()
+            undone.append(s)
+            undoCachedStroke(s)
+            invalidate(s.bounds)
+            onHistoryChange?()
         }
     }
     func redoStroke() {
         guard active == nil else { return }
         if let s = undone.popLast() {
-            strokes.append(s); invalidate(s.bounds); onHistoryChange?()
+            strokes.append(s)
+            redoCachedStroke(s)
+            invalidate(s.bounds)
+            onHistoryChange?()
         }
     }
     func clear() {
@@ -786,7 +931,8 @@ final class InkView: NSView {
             strokes.removeAll()
             undone.removeAll()
         }
-        discardInkCache()
+        // The cache belongs to the saved strokes during a reversible
+        // clear. Restoring them does not require rendering the history.
         needsDisplay = true
         onHistoryChange?()
     }

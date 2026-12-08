@@ -685,7 +685,8 @@ final class App: NSObject, NSApplicationDelegate, NSWindowDelegate, NSPopoverDel
                 button.imagePosition = isBoard ? .noImage : .imageLeading
                 button.toolTip = tip
             }
-            button.isEnabled = canvas?.isVisible == true && !busy && ink?.canClearDrawing == true
+            let enabled = canvas?.isVisible == true && !busy && ink?.canClearDrawing == true
+            if button.isEnabled != enabled { button.isEnabled = enabled }
         }
     }
     private func syncCanvasControls() {
