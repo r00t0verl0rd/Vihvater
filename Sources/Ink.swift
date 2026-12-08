@@ -65,8 +65,8 @@ final class InkView: NSView {
         let tool: DrawingTool
         let smoothing: CGFloat
         let pressureAllowed: Bool
-        var sensitivity: CGFloat = 0.5
-        var trail: CGFloat = 0.45
+        let sensitivity: CGFloat = 1
+        let trail: CGFloat = 1
         var usesPressure = false
         var samples: [Sample] = []
         var committed = CGMutablePath()
@@ -91,8 +91,6 @@ final class InkView: NSView {
     var ink = NSColor.systemBlue
     var thickness: CGFloat = 4 { didSet { refreshDrawingCursor() } }
     var pressureEnabled = true
-    var pressureSensitivity: CGFloat = 0.5
-    var brushTrail: CGFloat = 0.45
     var allowWindowDrag = false { didSet {
         if !allowWindowDrag {
             optionGeometry = false; geometryStart = nil
@@ -544,7 +542,6 @@ final class InkView: NSView {
         let color = tool == .marker ? ink.withAlphaComponent(ink.alphaComponent*0.35) : ink
         let stroke = Stroke(color:color,width:tool.nominalDiameter(thickness),
                             tool:tool,smoothing:max(0,min(1,smoothing)),pressureAllowed:tool == .inkBrush && pressureEnabled)
-        stroke.sensitivity = pressureSensitivity; stroke.trail = brushTrail
         if stroke.pressureAllowed, let pressure = tabletPressure(event) {
             stroke.usesPressure = true; stroke.pressure = pressure
         }

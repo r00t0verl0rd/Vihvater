@@ -49,9 +49,6 @@ final class App: NSObject, NSApplicationDelegate, NSWindowDelegate, NSPopoverDel
     private var boardInk = NSColor.white
     private var overlayInk = NSColor.systemBlue
     private var toolControl: NSSegmentedControl?
-    private var brushSensitivity: CGFloat = 0.5
-    private var brushTrail: CGFloat = 0.45
-    private var brushOptionsPanel: NSPanel?
     private var paperWell: NSColorWell?
     private var sizeMenu: NSPopUpButton?
     private var boardSizeLabel: NSTextField?
@@ -96,8 +93,8 @@ final class App: NSObject, NSApplicationDelegate, NSWindowDelegate, NSPopoverDel
         }
         boardInk = contrastingInk(boardPaper)
         pressureEnabled = defaults.object(forKey: "pressureEnabled") == nil || defaults.bool(forKey: "pressureEnabled")
-        brushSensitivity = defaults.object(forKey:"brushSensitivity") == nil ? 0.5 : CGFloat(max(0,min(1,defaults.double(forKey:"brushSensitivity"))))
-        brushTrail = defaults.object(forKey:"brushTrail") == nil ? 0.45 : CGFloat(max(0,min(1,defaults.double(forKey:"brushTrail"))))
+        defaults.removeObject(forKey:"brushSensitivity")
+        defaults.removeObject(forKey:"brushTrail")
         micGain.doubleValue = max(0,min(18,defaults.double(forKey: "micGainDB")))
         micGain.target = self; micGain.action = #selector(micGainChanged(_:))
         micGain.isContinuous = true
@@ -194,7 +191,7 @@ final class App: NSObject, NSApplicationDelegate, NSWindowDelegate, NSPopoverDel
             return false
         }
         guard event.type == .keyDown, !busy, savePanel == nil, dialogDepth == 0,
-              !settingsPopover.isShown, brushOptionsPanel?.isVisible != true,
+              !settingsPopover.isShown,
               selector == nil, currentTool != .cursor,
               let w = event.window ?? NSApp.keyWindow,
               w === canvas || w === toolbar,
@@ -348,7 +345,6 @@ final class App: NSObject, NSApplicationDelegate, NSWindowDelegate, NSPopoverDel
         finishResize()
         rememberBoardSize()
         closeSettings()
-        brushOptionsPanel?.orderOut(nil); brushOptionsPanel = nil
         selector?.orderOut(nil); selector = nil
         regionBorder?.orderOut(nil); regionBorder = nil; regionBorderView = nil
         canvas?.orderOut(nil); canvas = nil
@@ -473,7 +469,6 @@ final class App: NSObject, NSApplicationDelegate, NSWindowDelegate, NSPopoverDel
             view.onGeometryEnd = { [weak self] in self?.rememberBoardSize() }
         }
         view.pressureEnabled = pressureEnabled
-        view.pressureSensitivity = brushSensitivity; view.brushTrail = brushTrail
         view.tool = board ? .inkBrush : .cursor; currentTool = view.tool
         p.contentView = view
         p.onKeyboardEvent = { [weak self] event in self?.handleDrawingKeyboard(event) ?? false }
@@ -716,8 +711,7 @@ final class App: NSObject, NSApplicationDelegate, NSWindowDelegate, NSPopoverDel
         let pressure = NSButton(checkboxWithTitle:"Нажим",target:self,action:#selector(pressureChanged(_:)))
         pressure.controlSize = .large; pressure.state = pressureEnabled ? .on : .off; pressureToggle = pressure
         pressure.heightAnchor.constraint(equalToConstant:ToolbarStyle.height).isActive = true
-        let brush = button("Кисть","slider.horizontal.3",#selector(showBrushOptions),"Чувствительность и шлейф")
-        let adjustments = group("Кисть",[label("Размер"),width,widthValue,label("Плотность"),opacity,opacityValue,pressure,brush])
+        let adjustments = group("Кисть",[label("Размер"),width,widthValue,label("Плотность"),opacity,opacityValue,pressure])
         let open = button(isBoard ? "Открыть" : "Выбрать",isBoard ? "rectangle" : "viewfinder",#selector(prepareCanvas),isBoard ? "Открыть / показать холст" : "Выбрать область / слой")
         open.widthAnchor.constraint(equalToConstant:90).isActive = true
         openButton = open
@@ -790,33 +784,6 @@ final class App: NSObject, NSApplicationDelegate, NSWindowDelegate, NSPopoverDel
         updateBoardSizeLabel(); syncColorControls()
         p.orderFrontRegardless()
     }
-    @objc func showBrushOptions() {
-        // The extra panel is never opened while recording, to avoid showing
-        // controls in a screen recording. Normal brush/color controls remain live.
-        guard !recording,!busy else { return }
-        if let panel = brushOptionsPanel,panel.isVisible { panel.orderOut(nil); return }
-        let p = KeyPanel(contentRect:CGRect(x:0,y:0,width:350,height:126),styleMask:[.titled,.closable,.utilityWindow],backing:.buffered,defer:false)
-        p.title = "Чернильная кисть"; p.level = .statusBar; p.isReleasedWhenClosed = false; p.hidesOnDeactivate = false
-        let sensitivity = NSSlider(value:Double(brushSensitivity)*100,minValue:0,maxValue:100,target:self,action:#selector(sensitivityChanged(_:)))
-        let trail = NSSlider(value:Double(brushTrail)*100,minValue:0,maxValue:100,target:self,action:#selector(trailChanged(_:)))
-        for control in [sensitivity,trail] { control.widthAnchor.constraint(equalToConstant:180).isActive = true; control.isContinuous = true }
-        let l1 = NSTextField(labelWithString:"Чувствительность"),l2 = NSTextField(labelWithString:"Шлейф / мягкость")
-        for l in [l1,l2] { l.widthAnchor.constraint(equalToConstant:124).isActive = true }
-        let rows = NSStackView(views:[NSStackView(views:[l1,sensitivity]),NSStackView(views:[l2,trail]),NSTextField(labelWithString:"0% — без шлейфа; 100% — мягкие чернила")])
-        rows.orientation = .vertical; rows.alignment = .leading; rows.spacing = 9; rows.translatesAutoresizingMaskIntoConstraints = false
-        let content = NSView(); content.addSubview(rows); p.contentView = content
-        NSLayoutConstraint.activate([rows.leadingAnchor.constraint(equalTo:content.leadingAnchor,constant:14),rows.centerYAnchor.constraint(equalTo:content.centerYAnchor)])
-        if let f = toolbar?.frame { p.setFrameOrigin(CGPoint(x:f.midX-175,y:f.minY-p.frame.height-6)) } else { p.center() }
-        brushOptionsPanel = p; p.makeKeyAndOrderFront(nil)
-    }
-    @objc func sensitivityChanged(_ sender:NSSlider) {
-        brushSensitivity = CGFloat(sender.doubleValue/100); ink?.pressureSensitivity = brushSensitivity
-        defaults.set(Double(brushSensitivity),forKey:"brushSensitivity")
-    }
-    @objc func trailChanged(_ sender:NSSlider) {
-        brushTrail = CGFloat(sender.doubleValue/100); ink?.brushTrail = brushTrail
-        defaults.set(Double(brushTrail),forKey:"brushTrail")
-    }
     @objc func hideOverlay() {
         guard !isBoard else { return }
         closeSettings(); chooseTool(.cursor); canvas?.orderOut(nil); toolbar?.orderOut(nil)
@@ -880,7 +847,6 @@ final class App: NSObject, NSApplicationDelegate, NSWindowDelegate, NSPopoverDel
         guard !busy, dialogDepth == 0, selector == nil else { return }
         if recording { Task { await stopRecording() }; return }
         closeSettings()
-        brushOptionsPanel?.orderOut(nil)
         finishResize()
         guard let screen = selectedScreen else { return }
         if canvas == nil && mode.indexOfSelectedItem == 1 {
@@ -903,7 +869,7 @@ final class App: NSObject, NSApplicationDelegate, NSWindowDelegate, NSPopoverDel
     private func lowerDrawingWindows() -> [DialogWindow] {
         dialogDepth += 1
         ink?.updateModifiers([])
-        let windows: [NSWindow?] = [canvas,toolbar,regionBorder,brushOptionsPanel,selector]
+        let windows: [NSWindow?] = [canvas,toolbar,regionBorder,selector]
         var snapshot: [DialogWindow] = []
         for case let w? in windows {
             snapshot.append(DialogWindow(window:w,level:w.level,ignoresMouseEvents:w.ignoresMouseEvents))
@@ -938,7 +904,6 @@ final class App: NSObject, NSApplicationDelegate, NSWindowDelegate, NSPopoverDel
     func chooseFileAndStart() {
         guard savePanel == nil, !busy, !recording else { return }
         closeSettings()
-        brushOptionsPanel?.orderOut(nil)
         let panel = NSSavePanel()
         panel.allowedContentTypes = [.mpeg4Movie]
         panel.nameFieldStringValue = "Vihvater-" + ISO8601DateFormatter().string(from:Date()).replacingOccurrences(of:":",with:"-") + ".mp4"
