@@ -111,7 +111,8 @@ final class App: NSObject, NSApplicationDelegate, NSWindowDelegate, NSPopoverDel
         currentTool = isBoard ? .inkBrush : .cursor
         monitor.target = self; monitor.action = #selector(changed(_:))
         microphone.target = self; microphone.action = #selector(changed(_:))
-        thickness = defaults.object(forKey: "thickness") == nil ? 4 : CGFloat(max(1,min(24,defaults.double(forKey: "thickness"))))
+        thickness = defaults.object(forKey: "thickness") == nil ? 4 :
+            DrawingTool.clampedDiameter(CGFloat(defaults.double(forKey:"thickness")))
         defaults.removeObject(forKey:"smoothing") // Smoothing is always 100%.
         if let rgb = defaults.array(forKey: "boardPaper") as? [Double], rgb.count == 3,
            rgb.allSatisfy({ $0.isFinite && $0 >= 0 && $0 <= 1 }) {
@@ -816,7 +817,7 @@ final class App: NSObject, NSApplicationDelegate, NSWindowDelegate, NSPopoverDel
         preview.widthAnchor.constraint(equalToConstant:ToolbarStyle.height).isActive = true; preview.heightAnchor.constraint(equalToConstant:ToolbarStyle.height).isActive = true
         preview.toolTip = "Текущий цвет чернил"
         let sliderWidth: CGFloat = 66
-        let valueWidth: CGFloat = 51
+        let valueWidth: CGFloat = 58
         func sliderValue(_ text:String) -> NSTextField {
             let value = label(text)
             value.font = .monospacedDigitSystemFont(ofSize:11,weight:.medium)
@@ -862,7 +863,8 @@ final class App: NSObject, NSApplicationDelegate, NSWindowDelegate, NSPopoverDel
         paletteLabel?.widthAnchor.constraint(equalToConstant:34).isActive = true
         preview.onSelectInk = { [weak self] in self?.setPaletteTarget(paper:false) }
         let actions = row([config,record])
-        let width = slider(Double(thickness),1,24,#selector(widthChanged(_:)),"Толщина · [ уменьшить / ] увеличить",sliderWidth)
+        let width = slider(Double(thickness),Double(DrawingTool.minimumDiameter),Double(DrawingTool.maximumDiameter),
+                           #selector(widthChanged(_:)),"Размер 1–100 пт · [ уменьшить / ] увеличить",sliderWidth)
         brushWidthSlider = width
         let widthValue = sliderValue(strokeWidthText()); brushLabel = widthValue
         widthValue.toolTip = "Размер в пунктах: максимальный диаметр чернил или диаметр ластика"
@@ -1011,7 +1013,7 @@ final class App: NSObject, NSApplicationDelegate, NSWindowDelegate, NSPopoverDel
         return String(format:"%.1f пт",diameter)
     }
     private func setBrushWidth(_ value: CGFloat) {
-        thickness = max(1,min(24,value))
+        thickness = DrawingTool.clampedDiameter(value)
         brushWidthSlider?.doubleValue = Double(thickness)
         ink?.thickness = thickness
         defaults.set(Double(thickness),forKey:"thickness")
@@ -1020,7 +1022,7 @@ final class App: NSObject, NSApplicationDelegate, NSWindowDelegate, NSPopoverDel
     }
     private func adjustBrushWidth(_ direction: CGFloat) {
         // Photoshop-style steps: finer at small sizes, larger at wide sizes.
-        let step: CGFloat = thickness < 8 ? 1 : 2
+        let step: CGFloat = thickness < 8 ? 1 : (thickness < 30 ? 2 : 5)
         setBrushWidth(thickness+direction*step)
     }
     @objc func widthChanged(_ sender: NSSlider) {

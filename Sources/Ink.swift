@@ -4,9 +4,16 @@ import CoreGraphics
 enum DrawingTool: Int {
     case inkBrush, eraser, cursor
 
-    // A single width calculation for the rendered stroke, cursor and readout.
+    static let minimumDiameter: CGFloat = 1
+    static let maximumDiameter: CGFloat = 100
+    static func clampedDiameter(_ value: CGFloat) -> CGFloat {
+        guard value.isFinite else { return 4 }
+        return max(minimumDiameter,min(maximumDiameter,value))
+    }
+
+    // Both tools use the actual diameter displayed by the shared slider.
     func nominalDiameter(_ thickness: CGFloat) -> CGFloat {
-        thickness * (self == .eraser ? 4 : 1)
+        Self.clampedDiameter(thickness)
     }
 }
 
@@ -185,9 +192,9 @@ final class InkView: NSView {
         let diameter = selectedTool.nominalDiameter(thickness)
         let radius = diameter/2
         let erasing = selectedTool == .eraser
-        let side = ceil(diameter + (erasing ? 8 : 30))
+        let side = ceil(diameter + (erasing ? 8 : 28))
         // Flipped drawing coordinates and top-left hot spot share an origin.
-        let center = CGPoint(x:radius+4,y:radius+(erasing ? 4 : 26))
+        let center = CGPoint(x:radius+4,y:radius+(erasing ? 4 : 24))
         let image = NSImage(size:CGSize(width:side,height:side),flipped:true) { _ in
             func outline(_ path: NSBezierPath, fill: NSColor? = nil, width: CGFloat = 1) {
                 if let fill = fill { fill.setFill(); path.fill() }
