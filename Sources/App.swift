@@ -897,15 +897,53 @@ final class App: NSObject, NSApplicationDelegate, NSWindowDelegate, NSPopoverDel
             }
         } catch { status.stringValue = "Ошибка"; alert(error) }
     }
+    // Miniature canvas and ink gesture, matching the Dock icon.
+    // Template artwork adapts to both light and dark menu bars.
+    private lazy var idleStatusImage = makeStatusImage(active: false)
+    private lazy var activeStatusImage = makeStatusImage(active: true)
+
+    private func makeStatusImage(active: Bool) -> NSImage {
+        let image = NSImage(size:NSSize(width:22,height:18),flipped:false) { _ in
+            NSColor.black.setStroke()
+            NSColor.black.setFill()
+            let frame = NSBezierPath()
+            frame.move(to:CGPoint(x:13.6,y:15.5))
+            frame.line(to:CGPoint(x:4.5,y:15.5))
+            frame.curve(to:CGPoint(x:2,y:13),controlPoint1:CGPoint(x:3.1,y:15.5),controlPoint2:CGPoint(x:2,y:14.4))
+            frame.line(to:CGPoint(x:2,y:5))
+            frame.curve(to:CGPoint(x:4.5,y:2.5),controlPoint1:CGPoint(x:2,y:3.6),controlPoint2:CGPoint(x:3.1,y:2.5))
+            frame.line(to:CGPoint(x:17.5,y:2.5))
+            frame.curve(to:CGPoint(x:20,y:5),controlPoint1:CGPoint(x:18.9,y:2.5),controlPoint2:CGPoint(x:20,y:3.6))
+            frame.line(to:CGPoint(x:20,y:9.1))
+            frame.lineWidth = 1.5
+            frame.lineJoinStyle = .round
+            frame.lineCapStyle = .round
+            frame.stroke()
+            let ink = NSBezierPath()
+            ink.move(to:CGPoint(x:4.8,y:5.1))
+            ink.curve(to:CGPoint(x:9.3,y:11.9),controlPoint1:CGPoint(x:6.5,y:8.2),controlPoint2:CGPoint(x:7.7,y:12.9))
+            ink.curve(to:CGPoint(x:11.7,y:7.2),controlPoint1:CGPoint(x:10.8,y:11),controlPoint2:CGPoint(x:9.6,y:7.7))
+            ink.curve(to:CGPoint(x:16.5,y:12.4),controlPoint1:CGPoint(x:13.4,y:6.8),controlPoint2:CGPoint(x:15.4,y:11.9))
+            ink.curve(to:CGPoint(x:12,y:5.5),controlPoint1:CGPoint(x:15.7,y:9),controlPoint2:CGPoint(x:14.1,y:5.4))
+            ink.curve(to:CGPoint(x:8.6,y:10.1),controlPoint1:CGPoint(x:9.6,y:5.6),controlPoint2:CGPoint(x:10.1,y:9.6))
+            ink.curve(to:CGPoint(x:4.8,y:5.1),controlPoint1:CGPoint(x:7.7,y:10.4),controlPoint2:CGPoint(x:6.2,y:6))
+            ink.close(); ink.fill()
+            let dot = NSBezierPath(ovalIn:CGRect(x:16,y:12,width:4.5,height:4.5))
+            if active { dot.fill() }
+            else { dot.lineWidth = 1.2; dot.stroke() }
+            return true
+        }
+        image.isTemplate = true
+        image.accessibilityDescription = active ? "Vihvater — запись" : "Vihvater"
+        return image
+    }
+
     private func updateStatusIcon() {
         guard let button = item?.button else { return }
-        let symbol = recording ? "record.circle.fill" : "record.circle"
-        let image = NSImage(systemSymbolName: symbol, accessibilityDescription: "Vihvater")
-        image?.isTemplate = true
-        button.image = image
+        button.image = recording ? activeStatusImage : idleStatusImage
         button.imagePosition = .imageLeft
-        button.title = ""
         button.toolTip = recording ? "Vihvater — запись" : "Vihvater — захват экрана"
+        if !recording { button.title = "" }
     }
     func updateTimer() {
         guard let date = started else { return }
