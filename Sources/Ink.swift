@@ -23,6 +23,7 @@ final class InkView: NSView {
         let pressureAllowed: Bool
         let sensitivity: CGFloat = 1
         let trail: CGFloat = 1
+        let glow: CGFloat
         var usesPressure = false
         var samples: [Sample] = []
         var committed = CGMutablePath()
@@ -39,14 +40,16 @@ final class InkView: NSView {
             return tool == .inkBrush ? b.insetBy(dx:-width*0.8-4,dy:-width*0.8-4) : b
         }
         init(color: NSColor, width: CGFloat, tool: DrawingTool,
-             smoothing: CGFloat, pressureAllowed: Bool) {
+             smoothing: CGFloat, pressureAllowed: Bool, glow: CGFloat) {
             self.color = color; self.width = width; self.tool = tool
             self.smoothing = smoothing; self.pressureAllowed = pressureAllowed
+            self.glow = glow
         }
     }
     var ink = NSColor.systemBlue
     var thickness: CGFloat = 4 { didSet { refreshDrawingCursor() } }
     var pressureEnabled = true
+    var glowIntensity: CGFloat = 1
     var allowWindowDrag = false { didSet {
         if !allowWindowDrag {
             optionGeometry = false; geometryStart = nil
@@ -329,10 +332,11 @@ final class InkView: NSView {
         }
         // Fill all overlapping ribbons in one nonzero-winding operation.
         // Opacity is applied once, not once for every input sample.
-        if stroke.tool == .inkBrush && stroke.trail > 0.01 {
-            let strength = stroke.trail
-            ctx.setShadow(offset:.zero,blur:max(0.5,stroke.width*0.65*strength),
-                color:stroke.color.withAlphaComponent(stroke.color.alphaComponent*0.62*strength).cgColor)
+        // Glow is purely visual: keep position smoothing, pressure and
+        // taper independent of this setting. Zero skips the shadow entirely.
+        if stroke.tool == .inkBrush && stroke.glow > 0 {
+            ctx.setShadow(offset:.zero,blur:max(0.5,stroke.width*0.65),
+                color:stroke.color.withAlphaComponent(stroke.color.alphaComponent*0.62*stroke.glow).cgColor)
         }
         ctx.addPath(stroke.committed); ctx.addPath(stroke.tail)
         ctx.fillPath(using:.winding)
@@ -470,7 +474,8 @@ final class InkView: NSView {
         pointerEvent(event)
         let p = convert(event.locationInWindow,from:nil)
         let stroke = Stroke(color:ink,width:tool.nominalDiameter(thickness),
-                            tool:tool,smoothing:max(0,min(1,smoothing)),pressureAllowed:tool == .inkBrush && pressureEnabled)
+                            tool:tool,smoothing:max(0,min(1,smoothing)),pressureAllowed:tool == .inkBrush && pressureEnabled,
+                            glow:tool == .inkBrush ? max(0,min(1,glowIntensity)) : 0)
         if stroke.pressureAllowed, let pressure = tabletPressure(event) {
             stroke.usesPressure = true; stroke.pressure = pressure
         }

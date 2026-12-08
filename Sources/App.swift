@@ -62,6 +62,9 @@ final class App: NSObject, NSApplicationDelegate, NSWindowDelegate, NSPopoverDel
     private var colorField: InkColorField?
     private var colorPreview: InkColorPreview?
     private var opacitySlider: NSSlider?
+    private var glowSlider: NSSlider?
+    private var glowLabel: NSTextField?
+    private var glowIntensity: CGFloat = 1
     private var opacityLabel: NSTextField?
     private var selectedHue: CGFloat = 0.6
     private var recordButton: NSButton?
@@ -97,6 +100,8 @@ final class App: NSObject, NSApplicationDelegate, NSWindowDelegate, NSPopoverDel
         pressureEnabled = defaults.object(forKey: "pressureEnabled") == nil || defaults.bool(forKey: "pressureEnabled")
         defaults.removeObject(forKey:"brushSensitivity")
         defaults.removeObject(forKey:"brushTrail")
+        let savedGlow = defaults.object(forKey:"glowIntensity") == nil ? 1 : defaults.double(forKey:"glowIntensity")
+        glowIntensity = CGFloat(savedGlow.isFinite ? max(0,min(1,savedGlow)) : 1)
         micGain.doubleValue = max(0,min(18,defaults.double(forKey: "micGainDB")))
         micGain.target = self; micGain.action = #selector(micGainChanged(_:))
         micGain.isContinuous = true
@@ -359,6 +364,7 @@ final class App: NSObject, NSApplicationDelegate, NSWindowDelegate, NSPopoverDel
         ink = nil; region = nil
         boardSizeLabel = nil; resizeButton = nil; brushLabel = nil; brushWidthSlider = nil
         hueStrip = nil; colorField = nil; colorPreview = nil; opacitySlider = nil; opacityLabel = nil
+        glowSlider = nil; glowLabel = nil
     }
     private func hideCanvas() {
         finishResize()
@@ -474,6 +480,7 @@ final class App: NSObject, NSApplicationDelegate, NSWindowDelegate, NSPopoverDel
             view.onGeometryEnd = { [weak self] in self?.rememberBoardSize() }
         }
         view.pressureEnabled = pressureEnabled
+        view.glowIntensity = glowIntensity
         view.tool = board ? .inkBrush : .cursor; currentTool = view.tool
         p.contentView = view
         p.onKeyboardEvent = { [weak self] event in self?.handleDrawingKeyboard(event) ?? false }
@@ -695,7 +702,13 @@ final class App: NSObject, NSApplicationDelegate, NSWindowDelegate, NSPopoverDel
         preview.widthAnchor.constraint(equalToConstant:ToolbarStyle.height).isActive = true; preview.heightAnchor.constraint(equalToConstant:ToolbarStyle.height).isActive = true
         preview.toolTip = "Текущий цвет чернил"
         let opacity = slider(100,5,100,#selector(opacityChanged(_:)),"Непрозрачность",65); opacitySlider = opacity
-        let opacityValue = label("100%"); opacityValue.widthAnchor.constraint(equalToConstant:32).isActive = true; opacityLabel = opacityValue
+        let opacityValue = label("100%"); opacityValue.widthAnchor.constraint(equalToConstant:36).isActive = true; opacityLabel = opacityValue
+        let glow = slider(Double(glowIntensity)*100,0,100,#selector(glowChanged(_:)),"Свечение чернил: 0% — без ореола, 100% — исходный максимум",60)
+        glowSlider = glow
+        let glowValue = label(String(format:"%.0f%%",Double(glowIntensity)*100))
+        glowValue.widthAnchor.constraint(equalToConstant:36).isActive = true
+        glowLabel = glowValue
+        glow.isEnabled = currentTool == .inkBrush
         let undoButton = button("","arrow.uturn.backward",#selector(undo),"Отмена (⌘Z)")
         let redoButton = button("","arrow.uturn.forward",#selector(redo),"Повтор")
         let clearButton = button("Очистить","trash",#selector(clear),"Очистить холст / слой рисунка")
@@ -716,7 +729,8 @@ final class App: NSObject, NSApplicationDelegate, NSWindowDelegate, NSPopoverDel
         let pressure = NSButton(checkboxWithTitle:"Нажим",target:self,action:#selector(pressureChanged(_:)))
         pressure.controlSize = .large; pressure.state = pressureEnabled ? .on : .off; pressureToggle = pressure
         pressure.heightAnchor.constraint(equalToConstant:ToolbarStyle.height).isActive = true
-        let adjustments = group("Кисть",[label("Размер"),width,widthValue,label("Плотность"),opacity,opacityValue,pressure])
+        let adjustments = group("Кисть",[label("Размер"),width,widthValue,label("Плотность"),opacity,opacityValue,
+                                        label("Свечение"),glow,glowValue,pressure])
         openButton = nil
         closeCanvasButton = nil
         clearCanvasButton = clearButton
@@ -805,6 +819,7 @@ final class App: NSObject, NSApplicationDelegate, NSWindowDelegate, NSPopoverDel
     private func chooseTool(_ tool: DrawingTool) {
         if resizeMode { finishResize() }
         currentTool = tool; ink?.tool = tool
+        glowSlider?.isEnabled = tool == .inkBrush
         toolControl?.selectedSegment = tool.rawValue
         brushLabel?.stringValue = strokeWidthText()
         canvas?.ignoresMouseEvents = !isBoard && tool == .cursor
@@ -834,6 +849,12 @@ final class App: NSObject, NSApplicationDelegate, NSWindowDelegate, NSPopoverDel
             if let ink = ink { canvas?.makeFirstResponder(ink) }
             ink?.updateCursorUnderPointer()
         }
+    }
+    @objc func glowChanged(_ sender: NSSlider) {
+        glowIntensity = CGFloat(max(0,min(100,sender.doubleValue))/100)
+        ink?.glowIntensity = glowIntensity
+        glowLabel?.stringValue = String(format:"%.0f%%",Double(glowIntensity)*100)
+        defaults.set(Double(glowIntensity),forKey:"glowIntensity")
     }
     @objc func pressureChanged(_ sender: NSButton) {
         pressureEnabled = sender.state == .on
