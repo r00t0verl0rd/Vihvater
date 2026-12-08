@@ -22,6 +22,10 @@ final class App: NSObject, NSApplicationDelegate, NSWindowDelegate {
     var toolbar: KeyPanel?
     var selector: KeyPanel?
     var region: CGRect?
+    private var regionBorder: NSPanel?
+    private var regionBorderView: RegionBorderView?
+    private var pressureEnabled = true
+    private var pressureToggle: NSButton?
     var recorder: Recorder?
     var recording = false
     var busy = false
@@ -66,6 +70,7 @@ final class App: NSObject, NSApplicationDelegate, NSWindowDelegate {
             boardPaper = NSColor(srgbRed: rgb[0], green: rgb[1], blue: rgb[2], alpha: 1)
         }
         boardInk = contrastingInk(boardPaper)
+        pressureEnabled = defaults.object(forKey: "pressureEnabled") == nil || defaults.bool(forKey: "pressureEnabled")
         refreshDevices()
         updatePrepareTitle()
         start.target = self; start.action = #selector(toggleRecord)
@@ -183,9 +188,10 @@ final class App: NSObject, NSApplicationDelegate, NSWindowDelegate {
     func closeCanvas() {
         rememberBoardSize()
         selector?.orderOut(nil); selector = nil
+        regionBorder?.orderOut(nil); regionBorder = nil; regionBorderView = nil
         canvas?.orderOut(nil); canvas = nil
         toolbar?.orderOut(nil); toolbar = nil
-        toolControl = nil; paperWell = nil; sizeMenu = nil; recordButton = nil
+        toolControl = nil; paperWell = nil; sizeMenu = nil; recordButton = nil; pressureToggle = nil
         ink = nil; region = nil
     }
     private func hideCanvas() {
@@ -286,6 +292,7 @@ final class App: NSObject, NSApplicationDelegate, NSWindowDelegate {
         let view = InkView(frame: CGRect(origin: .zero,size: frame.size))
         view.autoresizingMask = [.width,.height]; view.paper = board ? boardPaper : nil
         view.ink = currentColor; view.thickness = thickness; view.smoothing = smoothing
+        view.pressureEnabled = pressureEnabled
         view.tool = board ? .pen : .cursor; currentTool = view.tool
         p.contentView = view
         ink = view; canvas = p
@@ -293,6 +300,24 @@ final class App: NSObject, NSApplicationDelegate, NSWindowDelegate {
         if board { p.makeKeyAndOrderFront(nil) } else { p.orderFrontRegardless() }
         settings.orderOut(nil)
         createToolbar(screen: screen)
+        if rect != nil { createRegionBorder(frame: frame, screen: screen) }
+    }
+    private func createRegionBorder(frame: CGRect, screen: NSScreen) {
+        regionBorder?.orderOut(nil)
+        let outer = frame.insetBy(dx: -4, dy: -4).intersection(screen.frame)
+        let p = NSPanel(contentRect: outer, styleMask: [.borderless,.nonactivatingPanel],
+                        backing: .buffered, defer: false)
+        p.setFrame(outer, display: true)
+        p.level = NSWindow.Level(rawValue: NSWindow.Level.floating.rawValue + 1)
+        p.isOpaque = false; p.backgroundColor = .clear
+        p.hasShadow = false; p.ignoresMouseEvents = true; p.hidesOnDeactivate = false
+        p.isReleasedWhenClosed = false
+        p.collectionBehavior = [.canJoinAllSpaces,.fullScreenAuxiliary]
+        let view = RegionBorderView(frame: CGRect(origin: .zero,size: outer.size))
+        view.outline = frame.offsetBy(dx: -outer.minX, dy: -outer.minY)
+        p.contentView = view
+        regionBorder = p; regionBorderView = view
+        p.orderFrontRegardless()
     }
 
     private func contrastingInk(_ color: NSColor) -> NSColor {
@@ -342,7 +367,7 @@ final class App: NSObject, NSApplicationDelegate, NSWindowDelegate {
 
     func createToolbar(screen: NSScreen) {
         let w = min(680, screen.visibleFrame.width-20)
-        let h: CGFloat = isBoard ? 92 : 72
+        let h: CGFloat = isBoard ? 112 : 92
         let p = KeyPanel(contentRect: CGRect(x: screen.visibleFrame.midX-w/2,y:screen.visibleFrame.maxY-h-38,width:w,height:h),
                         styleMask: [.titled,.closable,.utilityWindow,.nonactivatingPanel], backing: .buffered, defer: false)
         p.title = isBoard ? "Инструменты холста" : "Рисование поверх экрана"
@@ -372,7 +397,11 @@ final class App: NSObject, NSApplicationDelegate, NSWindowDelegate {
             NSButton(title:"⚙",target:self,action:#selector(showSettings))]
         if !isBoard { secondViews.append(NSButton(title:"Скрыть",target:self,action:#selector(hideOverlay))) }
         let second = row(secondViews)
-        let stack = NSStackView(views: [first, second])
+        let pressure = NSButton(checkboxWithTitle: "Нажим пера", target: self, action: #selector(pressureChanged(_:)))
+        pressure.state = pressureEnabled ? .on : .off
+        pressure.toolTip = "Толщина чернильного штриха зависит от давления планшета"
+        pressureToggle = pressure
+        let stack = NSStackView(views: [first, second, row([pressure])])
         stack.orientation = .vertical; stack.alignment = .leading; stack.spacing = 4
         if isBoard {
             let well = NSColorWell(frame: .zero); well.color = boardPaper
@@ -406,6 +435,11 @@ final class App: NSObject, NSApplicationDelegate, NSWindowDelegate {
     }
     @objc func toolChanged(_ sender: NSSegmentedControl) {
         chooseTool(DrawingTool(rawValue: sender.selectedSegment) ?? .pen)
+    }
+    @objc func pressureChanged(_ sender: NSButton) {
+        pressureEnabled = sender.state == .on
+        ink?.pressureEnabled = pressureEnabled
+        defaults.set(pressureEnabled, forKey: "pressureEnabled")
     }
     @objc func widthChanged(_ sender: NSSlider) { thickness = CGFloat(sender.doubleValue); ink?.thickness = thickness; defaults.set(sender.doubleValue,forKey:"thickness") }
     @objc func smoothChanged(_ sender: NSSlider) { smoothing = CGFloat(sender.doubleValue/100); ink?.smoothing = smoothing; defaults.set(sender.doubleValue/100,forKey:"smoothing") }
@@ -473,7 +507,7 @@ final class App: NSObject, NSApplicationDelegate, NSWindowDelegate {
                 guard let display = content.displays.first(where: { $0.displayID == displayID(screen) }) else {
                     throw CaptureFailure.message("Монитор отключён.")
                 }
-                let hiddenIDs = [settings.windowNumber,toolbar?.windowNumber ?? -1]
+                let hiddenIDs = [settings.windowNumber,toolbar?.windowNumber ?? -1,regionBorder?.windowNumber ?? -1]
                 filter = SCContentFilter(display: display, excludingWindows: content.windows.filter { hiddenIDs.contains(Int($0.windowID)) })
                 if let rect = region {
                     config.sourceRect = rect
@@ -495,6 +529,7 @@ final class App: NSObject, NSApplicationDelegate, NSWindowDelegate {
             r.onFailure = { [weak self] _ in Task { @MainActor in if self?.recording == true { await self?.stopRecording() } } }
             try await r.start(filter:filter,configuration:config,bitrate:[800000,2000000,4000000,8000000][bitrate.indexOfSelectedItem],fps:frameRate,microphone:device,url:url)
             recorder = r; recording = true; started = Date()
+            regionBorderView?.recording = true
             start.title = "Остановить запись"; stopItem.title = start.title; recordButton?.title = "■ Стоп"
             status.stringValue = "Запись: \(w) × \(h)"
             updateTimer()
@@ -526,6 +561,7 @@ final class App: NSObject, NSApplicationDelegate, NSWindowDelegate {
         do { try await r.stop(); status.stringValue = "Видео сохранено" }
         catch { status.stringValue = "Ошибка записи"; alert(error) }
         recorder = nil; recording = false; started = nil
+        regionBorderView?.recording = false
         start.title = "Начать запись"; stopItem.title = start.title; recordButton?.title = "● Запись"; updateStatusIcon()
         setBusy(false); if isBoard { canvas?.makeKeyAndOrderFront(nil) } else { showSettings() }
     }

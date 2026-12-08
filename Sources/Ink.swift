@@ -1,4 +1,5 @@
 import AppKit
+import CoreGraphics
 
 enum DrawingTool: Int { case pen, marker, eraser, cursor }
 
@@ -8,9 +9,11 @@ final class InkView: NSView {
         var color: NSColor
         var width: CGFloat
         var tool: DrawingTool
+        var outline: CGMutablePath? = nil
     }
     var ink = NSColor.systemBlue
     var thickness: CGFloat = 4
+    var pressureEnabled = true
     var smoothing: CGFloat = 0.65
     var tool: DrawingTool = .pen
     var paper: NSColor? = NSColor(srgbRed: 0.11, green: 0.11, blue: 0.12, alpha: 1) { didSet { needsDisplay = true } }
@@ -20,6 +23,8 @@ final class InkView: NSView {
     private var previous: CGPoint = .zero
     private var filtered: CGPoint = .zero
     private var strokeSmoothing: CGFloat = 0
+    private var lastRadius: CGFloat = 0
+    private var filteredPressure: CGFloat = 1
 
     override var isFlipped: Bool { true }
     override var acceptsFirstResponder: Bool { true }
@@ -42,6 +47,13 @@ final class InkView: NSView {
         ctx.saveGState()
         if stroke.tool == .eraser { ctx.setBlendMode(.clear); NSColor.black.setStroke() }
         else { stroke.color.setStroke() }
+        if let outline = stroke.outline {
+            ctx.addPath(outline)
+            ctx.setFillColor(stroke.color.cgColor)
+            ctx.fillPath(using: .winding)
+            ctx.restoreGState()
+            return
+        }
         stroke.path.lineWidth = stroke.width
         stroke.path.lineCapStyle = .round
         stroke.path.lineJoinStyle = .round
@@ -58,11 +70,70 @@ final class InkView: NSView {
         path.move(to: p)
         path.line(to: CGPoint(x: p.x + 0.01, y: p.y))
         let color = tool == .marker ? ink.withAlphaComponent(0.35) : ink
-        let pressure: CGFloat = event.subtype == .tabletPoint && event.pressure > 0
-            ? 0.4 + CGFloat(event.pressure) * 0.6 : 1
-        let width = thickness * (tool == .marker || tool == .eraser ? 4 : pressure)
-        active = Stroke(path: path, color: color, width: width, tool: tool)
+        let width = thickness * (tool == .marker || tool == .eraser ? 4 : 1)
+        let pressure = tabletPressure(event)
+        var outline: CGMutablePath?
+        if tool == .pen, pressureEnabled, let pressure = pressure {
+            filteredPressure = pressure
+            lastRadius = inkRadius(pressure, width: width)
+            let shape = CGMutablePath()
+            addDisk(shape, center: p, radius: lastRadius)
+            outline = shape
+        }
+        active = Stroke(path: path, color: color, width: width, tool: tool, outline: outline)
         invalidate(points: [p, path.currentPoint], width: width)
+    }
+
+    private func tabletPressure(_ event: NSEvent) -> CGFloat? {
+        // MiniPen also emits mouse events with the tablet-point subtype.
+        guard event.subtype == .tabletPoint else { return nil }
+        let p = CGFloat(event.pressure)
+        return p.isFinite ? max(0, min(1, p)) : nil
+    }
+    private func inkRadius(_ pressure: CGFloat, width: CGFloat) -> CGFloat {
+        // Preserve a thin visible tip at the lightest contact, and make the
+        // width respond smoothly rather than jump at each hardware sample.
+        width * (0.12 + 0.88 * pow(max(0, min(1, pressure)), 0.75)) / 2
+    }
+    private func addDisk(_ path: CGMutablePath, center: CGPoint, radius: CGFloat) {
+        // Explicit winding matches the connecting quadrilaterals below.
+        path.move(to: CGPoint(x: center.x + radius,y: center.y))
+        path.addArc(center: center, radius: radius, startAngle: 0, endAngle: .pi * 2, clockwise: false)
+        path.closeSubpath()
+    }
+    private func addRibbon(_ path: CGMutablePath, from a: CGPoint, to b: CGPoint,
+                           r0: CGFloat, r1: CGFloat) {
+        let dx = b.x-a.x, dy = b.y-a.y, d = hypot(dx,dy)
+        if d > 0.0001 {
+            let nx = -dy/d, ny = dx/d
+            path.move(to: CGPoint(x:a.x-nx*r0,y:a.y-ny*r0))
+            path.addLine(to: CGPoint(x:b.x-nx*r1,y:b.y-ny*r1))
+            path.addLine(to: CGPoint(x:b.x+nx*r1,y:b.y+ny*r1))
+            path.addLine(to: CGPoint(x:a.x+nx*r0,y:a.y+ny*r0))
+            path.closeSubpath()
+        }
+        addDisk(path, center:b, radius:r1)
+    }
+    private func appendInk(_ stroke: Stroke, from a: CGPoint, c1: CGPoint, c2: CGPoint,
+                           to b: CGPoint, pressure: CGFloat?) {
+        guard let shape = stroke.outline else { return }
+        if let p = pressure { filteredPressure += 0.65 * (p-filteredPressure) }
+        let target = inkRadius(filteredPressure,width:stroke.width)
+        // Sample the cubic in a bounded number of steps. A straight,
+        // fast movement is connected by continuous geometry, never dots.
+        let chord = hypot(b.x-a.x,b.y-a.y)
+        let polygon = hypot(c1.x-a.x,c1.y-a.y)+hypot(c2.x-c1.x,c2.y-c1.y)+hypot(b.x-c2.x,b.y-c2.y)
+        let steps = max(1,min(32,Int(ceil(max(chord/18,(polygon-chord)/2)))))
+        var last = a, radius = lastRadius
+        for i in 1...steps {
+            let t = CGFloat(i)/CGFloat(steps), u = 1-t
+            let p = CGPoint(x:u*u*u*a.x+3*u*u*t*c1.x+3*u*t*t*c2.x+t*t*t*b.x,
+                            y:u*u*u*a.y+3*u*u*t*c1.y+3*u*t*t*c2.y+t*t*t*b.y)
+            let r = lastRadius+(target-lastRadius)*t
+            addRibbon(shape, from:last,to:p,r0:radius,r1:r)
+            last = p; radius = r
+        }
+        lastRadius = target
     }
 
     // The entire Bézier segment lies inside the bounding box of its endpoints
@@ -89,6 +160,7 @@ final class InkView: NSView {
         let from = stroke.path.currentPoint
         if s == 0 {
             stroke.path.line(to: p)
+            appendInk(stroke, from: from, c1: from, c2: p, to: p, pressure: tabletPressure(event))
             filtered = p
             invalidate(points: [from, p], width: stroke.width)
         } else {
@@ -102,6 +174,7 @@ final class InkView: NSView {
             let c2 = CGPoint(x: mid.x + (previous.x - mid.x) * 2/3,
                              y: mid.y + (previous.y - mid.y) * 2/3)
             stroke.path.curve(to: mid, controlPoint1: c1, controlPoint2: c2)
+            appendInk(stroke, from: from, c1: c1, c2: c2, to: mid, pressure: tabletPressure(event))
             invalidate(points: [from, c1, c2, mid], width: stroke.width)
         }
         previous = filtered
@@ -114,6 +187,7 @@ final class InkView: NSView {
         let from = stroke.path.currentPoint
         if strokeSmoothing == 0 {
             stroke.path.line(to: end)
+            appendInk(stroke, from: from, c1: from, c2: end, to: end, pressure: nil)
             invalidate(points: [from, end], width: stroke.width)
         } else {
             let c1 = CGPoint(x: from.x + (filtered.x - from.x) * 2/3,
@@ -121,6 +195,7 @@ final class InkView: NSView {
             let c2 = CGPoint(x: end.x + (filtered.x - end.x) * 2/3,
                              y: end.y + (filtered.y - end.y) * 2/3)
             stroke.path.curve(to: end, controlPoint1: c1, controlPoint2: c2)
+            appendInk(stroke, from: from, c1: c1, c2: c2, to: end, pressure: nil)
             invalidate(points: [from, c1, c2, end], width: stroke.width)
         }
         strokes.append(stroke)
@@ -191,5 +266,22 @@ final class RegionView: NSView {
     }
     override func keyDown(with event: NSEvent) {
         if event.keyCode == 53 { onSelect?(nil) } else { super.keyDown(with: event) }
+    }
+}
+
+
+// A separate click-through guide; excluded from ScreenCaptureKit by window ID.
+final class RegionBorderView: NSView {
+    var outline: CGRect = .zero { didSet { needsDisplay = true } }
+    var recording = false { didSet { needsDisplay = true } }
+    override func draw(_ dirtyRect: NSRect) {
+        NSGraphicsContext.current?.cgContext.clear(dirtyRect)
+        let r = outline.insetBy(dx: -1, dy: -1).intersection(bounds.insetBy(dx: 2, dy: 2))
+        guard !r.isEmpty else { return }
+        let path = NSBezierPath(rect: r)
+        path.lineWidth = 5
+        NSColor.black.withAlphaComponent(0.85).setStroke(); path.stroke()
+        path.lineWidth = 2.5
+        (recording ? NSColor.systemRed : NSColor.systemCyan).setStroke(); path.stroke()
     }
 }
