@@ -1099,29 +1099,54 @@ final class PaletteTargetButton: NSButton {
 
 // Native NSButton action, keyboard and accessibility behavior, with a
 // red fill independent of the user's accent color and the bezel style.
-final class RecordToolbarButton: NSButton {
+// Both right-column actions use the same dimensions, shape and typography.
+// The recording accent is confined to the outline, even while recording.
+final class ToolbarActionButton: NSButton {
+    var isRecordingAction = false { didSet { needsDisplay = true } }
     override func draw(_ dirtyRect: NSRect) {
-        let rect = bounds.insetBy(dx:1,dy:1)
-        let opacity: CGFloat = isEnabled ? 1 : 0.48
-        let shade = isHighlighted ? NSColor(srgbRed:0.72,green:0.07,blue:0.12,alpha:opacity) :
-            NSColor(srgbRed:0.88,green:0.12,blue:0.20,alpha:opacity)
-        shade.setFill()
-        NSBezierPath(roundedRect:rect,xRadius:10,yRadius:10).fill()
-        let textColor = NSColor.white.withAlphaComponent(isEnabled ? 1 : 0.8)
+        let rect = bounds.insetBy(dx:1.5,dy:1.5)
+        let opacity: CGFloat = isEnabled ? 1 : 0.45
+        let path = NSBezierPath(roundedRect:rect,xRadius:9,yRadius:9)
+        NSColor.labelColor.withAlphaComponent((isHighlighted ? 0.14 : 0.065)*opacity).setFill()
+        path.fill()
+        let border = isRecordingAction
+            ? NSColor(srgbRed:0.91,green:0.20,blue:0.28,alpha:opacity)
+            : NSColor.separatorColor.withAlphaComponent(0.55*opacity)
+        border.setStroke()
+        path.lineWidth = isRecordingAction ? 1.5 : 1
+        path.stroke()
+        let textColor = NSColor.labelColor.withAlphaComponent(opacity)
         let attrs: [NSAttributedString.Key:Any] = [
             .font:NSFont.systemFont(ofSize:12,weight:.semibold),.foregroundColor:textColor
         ]
         let text = title as NSString
         let size = text.size(withAttributes:attrs)
-        let x = rect.midX-(size.width+18)/2
-        let icon = CGRect(x:x,y:rect.midY-5,width:10,height:10)
-        textColor.setFill()
-        if title == "Стоп" {
-            NSBezierPath(roundedRect:icon,xRadius:2,yRadius:2).fill()
-        } else {
-            NSBezierPath(ovalIn:icon).fill()
+        let iconSize: CGFloat = 14
+        let spacing: CGFloat = 7
+        let x = rect.midX-(size.width+iconSize+spacing)/2
+        let iconRect = CGRect(x:x,y:rect.midY-iconSize/2,width:iconSize,height:iconSize)
+        if isRecordingAction {
+            let mark = iconRect.insetBy(dx:2,dy:2)
+            textColor.setFill()
+            if title == "Стоп" {
+                NSBezierPath(roundedRect:mark,xRadius:2,yRadius:2).fill()
+            } else {
+                NSBezierPath(ovalIn:mark).fill()
+            }
+        } else if let image = NSImage(systemSymbolName:"gearshape",accessibilityDescription:"Настройки"),
+                  let ctx = NSGraphicsContext.current?.cgContext {
+            ctx.saveGState()
+            ctx.clip(to:iconRect)
+            ctx.beginTransparencyLayer(auxiliaryInfo:nil)
+            image.draw(in:iconRect,from:.zero,operation:.sourceOver,fraction:1,
+                       respectFlipped:true,hints:nil)
+            ctx.setBlendMode(.sourceIn)
+            ctx.setFillColor(textColor.cgColor)
+            ctx.fill(iconRect)
+            ctx.endTransparencyLayer()
+            ctx.restoreGState()
         }
-        text.draw(at:CGPoint(x:x+18,y:rect.midY-size.height/2),withAttributes:attrs)
+        text.draw(at:CGPoint(x:x+iconSize+spacing,y:rect.midY-size.height/2),withAttributes:attrs)
     }
 }
 

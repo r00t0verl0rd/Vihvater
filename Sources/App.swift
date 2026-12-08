@@ -905,14 +905,20 @@ final class App: NSObject, NSApplicationDelegate, NSWindowDelegate, NSPopoverDel
             clearButton.imagePosition = .noImage
         }
         clearButton.widthAnchor.constraint(greaterThanOrEqualToConstant:isBoard ? 72 : 94).isActive = true
-        let config = button("Настройки","gearshape",#selector(showSettings),"Настройки записи"); settingsButton = config
-        let record = RecordToolbarButton(title:recording ? "Стоп" : "Запись",target:self,action:#selector(toggleRecord))
-        record.isBordered = false
+        let config = ToolbarActionButton(title:"Настройки",target:self,action:#selector(showSettings))
+        config.toolTip = "Настройки записи"
+        settingsButton = config
+        let record = ToolbarActionButton(title:recording ? "Стоп" : "Запись",target:self,action:#selector(toggleRecord))
+        record.isRecordingAction = true
         record.toolTip = "Начать или остановить запись (⌘R)"
-        record.heightAnchor.constraint(equalToConstant:ToolbarStyle.height).isActive = true
-        let rightWidth: CGFloat = 112
-        record.widthAnchor.constraint(equalToConstant:rightWidth).isActive = true
-        config.widthAnchor.constraint(equalToConstant:rightWidth).isActive = true
+        let rightWidth: CGFloat = 126
+        let actionHeight: CGFloat = 36
+        for action in [config,record] {
+            action.isBordered = false
+            action.widthAnchor.constraint(equalToConstant:rightWidth).isActive = true
+            action.heightAnchor.constraint(equalToConstant:actionHeight).isActive = true
+            action.setContentCompressionResistancePriority(.required,for:.horizontal)
+        }
         recordButton = record
         let palette = group("Цвет",[strip,field,preview])
         paletteLabel = palette.arrangedSubviews.first as? NSTextField
@@ -1018,7 +1024,7 @@ final class App: NSObject, NSApplicationDelegate, NSWindowDelegate, NSPopoverDel
         let leftHeight = ceil(left.fittingSize.height)
         let viewportWidth = min(leftBudget,leftWidth)
         let scrolling = leftWidth > viewportWidth
-        let panelHeight = max(leftHeight+(scrolling ? 14 : 0),ToolbarStyle.height*2+11)
+        let panelHeight = max(leftHeight+(scrolling ? 14 : 0),actionHeight*2+6)
         let leftView: NSView
         if scrolling {
             // Keep recording actions visible even when the display is
@@ -1041,7 +1047,7 @@ final class App: NSObject, NSApplicationDelegate, NSWindowDelegate, NSPopoverDel
         actionSpace.setContentHuggingPriority(.defaultLow,for:.vertical)
         let actions = NSStackView(views:[config,actionSpace,record])
         actions.orientation = .vertical; actions.alignment = .centerX; actions.spacing = 3
-        actions.edgeInsets = NSEdgeInsets(top:3,left:0,bottom:3,right:0)
+        actions.edgeInsets = NSEdgeInsets(top:0,left:0,bottom:0,right:0)
         actions.widthAnchor.constraint(equalToConstant:rightWidth).isActive = true
         actions.heightAnchor.constraint(equalToConstant:panelHeight).isActive = true
         let stack = row([leftView,actions])
@@ -1362,7 +1368,7 @@ final class App: NSObject, NSApplicationDelegate, NSWindowDelegate, NSPopoverDel
             try await r.start(filter:filter,configuration:config,bitrate:[800000,2000000,4000000,8000000][bitrate.indexOfSelectedItem],fps:frameRate,microphone:device,gainDB:micGain.doubleValue,url:url)
             recorder = r; recording = true; started = Date()
             regionBorderView?.recording = true
-            start.title = "Остановить запись"; stopItem.title = start.title; recordButton?.title = "Стоп"; recordButton?.image = NSImage(systemSymbolName:"stop.circle.fill",accessibilityDescription:"Стоп")
+            start.title = "Остановить запись"; stopItem.title = start.title; recordButton?.title = "Стоп"
             status.stringValue = "Запись: \(w) × \(h)"
             updateTimer()
             timer = Timer.scheduledTimer(withTimeInterval: 1,repeats: true) { [weak self] _ in
@@ -1432,7 +1438,7 @@ final class App: NSObject, NSApplicationDelegate, NSWindowDelegate, NSPopoverDel
         catch { status.stringValue = "Ошибка записи"; alert(error) }
         recorder = nil; recording = false; started = nil
         regionBorderView?.recording = false
-        start.title = "Начать запись"; stopItem.title = start.title; recordButton?.title = "Запись"; recordButton?.image = NSImage(systemSymbolName:"record.circle",accessibilityDescription:"Запись"); updateStatusIcon()
+        start.title = "Начать запись"; stopItem.title = start.title; recordButton?.title = "Запись"; updateStatusIcon()
         setBusy(false); if isBoard { canvas?.makeKeyAndOrderFront(nil) } else { chooseTool(.cursor) }; toolbar?.orderFrontRegardless()
     }
     func alert(_ error: Error) {
