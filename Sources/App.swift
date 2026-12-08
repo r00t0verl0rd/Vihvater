@@ -128,7 +128,7 @@ final class App: NSObject, NSApplicationDelegate, NSWindowDelegate, NSPopoverDel
         start.target = self; start.action = #selector(toggleRecord)
         start.bezelStyle = .rounded
         start.keyEquivalent = "\r"
-        prepare.target = self; prepare.action = #selector(prepareCanvas)
+        prepare.target = self; prepare.action = #selector(toggleCanvas)
         let refresh = NSButton(title: "Обновить устройства", target: self, action: #selector(refreshDevices))
         let stack = NSStackView()
         stack.orientation = .vertical; stack.alignment = .leading; stack.spacing = 8
@@ -384,7 +384,7 @@ final class App: NSObject, NSApplicationDelegate, NSWindowDelegate, NSPopoverDel
         toolbar?.orderFrontRegardless()
     }
     @objc func closeBoard() {
-        guard !busy, isBoard else { return }
+        guard !busy, isBoard, savePanel == nil, dialogDepth == 0 else { return }
         if recording {
             let question = NSAlert()
             question.messageText = "Остановить запись и закрыть холст?"
@@ -412,6 +412,14 @@ final class App: NSObject, NSApplicationDelegate, NSWindowDelegate, NSPopoverDel
     func windowDidEndLiveResize(_ notification: Notification) {
         guard let window = notification.object as? NSWindow, window === canvas else { return }
         rememberBoardSize()
+    }
+    @objc func toggleCanvas() {
+        guard !busy, savePanel == nil, dialogDepth == 0, selector == nil else { return }
+        if isBoard && canvas?.isVisible == true {
+            closeBoard()
+        } else {
+            prepareCanvas()
+        }
     }
     @objc func prepareCanvas() {
         guard !recording && !busy, savePanel == nil, dialogDepth == 0, let screen = selectedScreen else { return }
@@ -597,9 +605,16 @@ final class App: NSObject, NSApplicationDelegate, NSWindowDelegate, NSPopoverDel
         let visible = canvas?.isVisible == true
         clearCanvasButton?.isEnabled = visible && !busy
         closeCanvasButton?.isEnabled = visible && !busy
-        openButton?.isEnabled = !busy && !recording
+        openButton?.isEnabled = !busy && (!recording || (isBoard && visible))
         if isBoard {
-            openButton?.title = visible ? "Показать" : "Открыть"
+            let title = visible ? "Закрыть" : "Открыть"
+            let tip = visible ? "Закрыть холст, сохранив рисунок" : "Открыть холст"
+            openButton?.title = title
+            openButton?.image = NSImage(systemSymbolName:visible ? "xmark" : "rectangle",accessibilityDescription:tip)
+            openButton?.imagePosition = .imageLeading
+            openButton?.toolTip = tip
+            prepare.title = visible ? "Закрыть холст" : "Открыть холст"
+            prepare.isEnabled = !busy && (!recording || visible)
             guard let view = ink,visible else {
                 boardSizeLabel?.stringValue = "Закрыт"
                 return
@@ -618,7 +633,7 @@ final class App: NSObject, NSApplicationDelegate, NSWindowDelegate, NSPopoverDel
     @objc func toggleBoardResize() {
         guard isBoard,!recording,!busy else { return }
         if resizeMode { finishResize(); return }
-        if canvas == nil { prepareCanvas() }
+        if canvas?.isVisible != true { prepareCanvas() }
         guard let canvas = canvas, let ink = ink else { return }
         closeSettings()
         canvas.makeKeyAndOrderFront(nil)
@@ -633,7 +648,7 @@ final class App: NSObject, NSApplicationDelegate, NSWindowDelegate, NSPopoverDel
         let selection = sender.indexOfSelectedItem
         sender.selectItem(at: 0)
         guard selection > 0, isBoard,!recording,!busy else { return }
-        if canvas == nil { prepareCanvas() }
+        if canvas?.isVisible != true { prepareCanvas() }
         guard let canvas = canvas, let screen = selectedScreen else { return }
         if selection == 4 {
             if !resizeMode { toggleBoardResize() }
@@ -774,7 +789,7 @@ final class App: NSObject, NSApplicationDelegate, NSWindowDelegate, NSPopoverDel
         clearCanvasButton = clearButton
         var boardControls:[NSView] = []
         if !isFullScreenMode {
-            let open = button(isBoard ? "Открыть" : "Выбрать",isBoard ? "rectangle" : "viewfinder",#selector(prepareCanvas),isBoard ? "Открыть / показать холст" : "Выбрать область экрана")
+            let open = button(isBoard ? "Открыть" : "Выбрать",isBoard ? "rectangle" : "viewfinder",#selector(toggleCanvas),isBoard ? "Открыть холст" : "Выбрать область экрана")
             open.widthAnchor.constraint(equalToConstant:90).isActive = true
             openButton = open
             boardControls.append(open)
@@ -799,9 +814,7 @@ final class App: NSObject, NSApplicationDelegate, NSWindowDelegate, NSPopoverDel
             sizeLabel.widthAnchor.constraint(equalToConstant:76).isActive = true
             boardSizeLabel = sizeLabel
             resize.widthAnchor.constraint(equalToConstant:83).isActive = true
-            let close = button("Закрыть","xmark",#selector(closeBoard),"Закрыть холст")
-            closeCanvasButton = close
-            boardControls += [sizes,label("Фон"),well,resize,clearButton,close,sizeLabel]
+            boardControls += [sizes,label("Фон"),well,resize,clearButton,sizeLabel]
         } else if isFullScreenMode {
             // The whole monitor needs no region/layer selection. Drawing is
             // activated by its tool; Cursor returns normal mouse interaction.
