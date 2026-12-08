@@ -58,6 +58,8 @@ final class App: NSObject, NSApplicationDelegate, NSWindowDelegate, NSPopoverDel
     private var brushLabel: NSTextField?
     private var brushWidthSlider: NSSlider?
     private var keyboardMonitor: Any?
+    private var savePanel: NSSavePanel?
+    private var dialogDepth = 0
     private var hueStrip: HueStrip?
     private var colorField: InkColorField?
     private var colorPreview: InkColorPreview?
@@ -183,7 +185,7 @@ final class App: NSObject, NSApplicationDelegate, NSWindowDelegate, NSPopoverDel
                     self.ink?.updateModifiers(event.modifierFlags)
                     return event
                 }
-                guard !self.busy,!self.settingsPopover.isShown,
+                guard !self.busy,self.savePanel == nil,self.dialogDepth == 0,!self.settingsPopover.isShown,
                       self.brushOptionsPanel?.isVisible != true,
                       self.selector == nil,self.currentTool != .cursor,
                       let w = event.window ?? NSApp.keyWindow,
@@ -298,6 +300,7 @@ final class App: NSObject, NSApplicationDelegate, NSWindowDelegate, NSPopoverDel
         return screens.indices.contains(i) ? screens[i] : NSScreen.main
     }
     @objc func displayChanged() {
+        guard savePanel == nil, dialogDepth == 0 else { return }
         if recording { toggleRecord() }
         else if !busy { closeCanvas(); refreshDevices(); if let screen = selectedScreen { createToolbar(screen: screen) } }
     }
@@ -319,7 +322,7 @@ final class App: NSObject, NSApplicationDelegate, NSWindowDelegate, NSPopoverDel
     }
     private func closeSettings() { stopMicPreview(); if settingsPopover.isShown { settingsPopover.performClose(nil) } }
     @objc func showSettings() {
-        guard !busy, !recording else { return }
+        guard !busy, !recording, savePanel == nil, dialogDepth == 0 else { return }
         if settingsPopover.isShown { closeSettings(); return }
         if !isBoard { chooseTool(.cursor) }
         if toolbar == nil, let screen = selectedScreen { createToolbar(screen: screen) }
@@ -329,7 +332,7 @@ final class App: NSObject, NSApplicationDelegate, NSWindowDelegate, NSPopoverDel
         settingsPopover.show(relativeTo: anchor.bounds, of: anchor, preferredEdge: .maxY)
     }
     @objc func showTools() {
-        guard !busy else { return }
+        guard !busy, savePanel == nil, dialogDepth == 0 else { return }
         if let canvas = canvas {
             if isBoard { canvas.makeKeyAndOrderFront(nil) }
             else { canvas.orderFrontRegardless() }
@@ -375,7 +378,7 @@ final class App: NSObject, NSApplicationDelegate, NSWindowDelegate, NSPopoverDel
             question.informativeText = "Запись будет завершена. Рисунок сохранится до смены режима или выхода."
             question.addButton(withTitle: "Остановить и закрыть")
             question.addButton(withTitle: "Отмена")
-            guard question.runModal() == .alertFirstButtonReturn else { return }
+            guard presentAlert(question) == .alertFirstButtonReturn else { return }
             Task { await stopRecording(); hideCanvas() }
         } else { hideCanvas() }
     }
@@ -398,7 +401,7 @@ final class App: NSObject, NSApplicationDelegate, NSWindowDelegate, NSPopoverDel
         rememberBoardSize()
     }
     @objc func prepareCanvas() {
-        guard !recording && !busy, let screen = selectedScreen else { return }
+        guard !recording && !busy, savePanel == nil, dialogDepth == 0, let screen = selectedScreen else { return }
         if isBoard, let canvas = canvas {
             closeSettings()
             canvas.makeKeyAndOrderFront(nil); toolbar?.orderFrontRegardless()
@@ -805,7 +808,12 @@ final class App: NSObject, NSApplicationDelegate, NSWindowDelegate, NSPopoverDel
     @objc func clear() { ink?.clear() }
 
     @objc func toggleRecord() {
-        guard !busy else { return }
+        if let panel = savePanel {
+            NSApp.activate(ignoringOtherApps:true)
+            panel.makeKeyAndOrderFront(nil)
+            return
+        }
+        guard !busy, dialogDepth == 0, selector == nil else { return }
         if recording { Task { await stopRecording() }; return }
         closeSettings()
         brushOptionsPanel?.orderOut(nil)
@@ -819,16 +827,88 @@ final class App: NSObject, NSApplicationDelegate, NSWindowDelegate, NSPopoverDel
             chooseFileAndStart()
         }
     }
+    // Canvas/toolbar use elevated window levels. A regular AppKit save
+    // panel or permission/error dialog can otherwise appear behind them,
+    // creating an apparent deadlock even while the modal event loop runs.
+    private struct DialogWindow {
+        let window: NSWindow
+        let level: NSWindow.Level
+        let ignoresMouseEvents: Bool
+    }
+    private func lowerDrawingWindows() -> [DialogWindow] {
+        dialogDepth += 1
+        ink?.updateModifiers([])
+        let windows: [NSWindow?] = [canvas,toolbar,regionBorder,brushOptionsPanel,selector]
+        var snapshot: [DialogWindow] = []
+        for case let w? in windows {
+            snapshot.append(DialogWindow(window:w,level:w.level,ignoresMouseEvents:w.ignoresMouseEvents))
+            w.level = .normal
+            w.ignoresMouseEvents = true
+        }
+        return snapshot
+    }
+    private func restoreDrawingWindows(_ snapshot: [DialogWindow]) {
+        for entry in snapshot {
+            entry.window.level = entry.level
+            entry.window.ignoresMouseEvents = entry.ignoresMouseEvents
+        }
+        dialogDepth = max(0,dialogDepth-1)
+        if dialogDepth == 0 {
+            if isBoard,let canvas = canvas,canvas.isVisible {
+                canvas.makeKeyAndOrderFront(nil)
+                if let ink = ink { canvas.makeFirstResponder(ink) }
+            }
+            if toolbar?.isVisible == true { toolbar?.orderFrontRegardless() }
+            ink?.updateModifiers(NSEvent.modifierFlags)
+        }
+    }
+    private func presentAlert(_ question: NSAlert) -> NSApplication.ModalResponse {
+        let snapshot = lowerDrawingWindows()
+        defer { restoreDrawingWindows(snapshot) }
+        NSApp.activate(ignoringOtherApps:true)
+        question.window.level = .modalPanel
+        question.window.center()
+        return question.runModal()
+    }
     func chooseFileAndStart() {
+        guard savePanel == nil, !busy, !recording else { return }
+        closeSettings()
+        brushOptionsPanel?.orderOut(nil)
         let panel = NSSavePanel()
         panel.allowedContentTypes = [.mpeg4Movie]
-        panel.nameFieldStringValue = "Vihvater-" + ISO8601DateFormatter().string(from: Date()).replacingOccurrences(of:":",with:"-") + ".mp4"
+        panel.nameFieldStringValue = "Vihvater-" + ISO8601DateFormatter().string(from:Date()).replacingOccurrences(of:":",with:"-") + ".mp4"
         panel.canCreateDirectories = true
-        if panel.runModal() == .OK, let url = panel.url {
-            // NSSavePanel can confirm replacement; do not destroy an existing recording.
-            if FileManager.default.fileExists(atPath: url.path) { alert(CaptureFailure.message("Выберите новое имя файла.")); return }
-            Task { await startRecording(url: url) }
+        panel.title = "Сохранить запись Vihvater"
+        panel.prompt = "Начать запись"
+        panel.level = .modalPanel
+        if let screen = selectedScreen {
+            let frame = screen.visibleFrame
+            panel.setFrameOrigin(CGPoint(x:frame.midX-panel.frame.width/2,y:frame.midY-panel.frame.height/2))
         }
+        savePanel = panel
+        status.stringValue = "Выберите файл MP4…"
+        recordButton?.title = "Выбор файла…"
+        let snapshot = lowerDrawingWindows()
+        NSApp.activate(ignoringOtherApps:true)
+        // Avoid a nested blocking runModal() from a nonactivating toolbar.
+        panel.begin { [weak self] response in
+            MainActor.assumeIsolated {
+                guard let self = self else { return }
+                let url = response == .OK ? panel.url : nil
+                self.savePanel = nil
+                self.restoreDrawingWindows(snapshot)
+                self.recordButton?.title = "Запись"
+                self.status.stringValue = "Готово"
+                guard let url = url else { return }
+                // Never overwrite an existing video.
+                if FileManager.default.fileExists(atPath:url.path) {
+                    self.alert(CaptureFailure.message("Выберите новое имя файла."))
+                    return
+                }
+                Task { @MainActor in await self.startRecording(url:url) }
+            }
+        }
+        panel.makeKeyAndOrderFront(nil)
     }
     func setBusy(_ value: Bool) {
         busy = value
@@ -846,10 +926,33 @@ final class App: NSObject, NSApplicationDelegate, NSWindowDelegate, NSPopoverDel
     func startRecording(url: URL) async {
         guard !busy, !recording, let screen = selectedScreen, let canvas = canvas else { return }
         setBusy(true); status.stringValue = "Подготовка записи…"
-        defer { setBusy(false) }
+        recordButton?.title = "Подготовка…"
+        stopItem.title = "Подготовка записи…"
+        defer {
+            if !recording {
+                recordButton?.title = "Запись"
+                stopItem.title = "Начать запись"
+            }
+            setBusy(false)
+        }
         do {
-            if !CGPreflightScreenCaptureAccess() && !CGRequestScreenCaptureAccess() {
-                throw CaptureFailure.message("Разрешите запись экрана в настройках macOS и перезапустите Vihvater.")
+            if !CGPreflightScreenCaptureAccess() {
+                let snapshot = lowerDrawingWindows()
+                NSApp.activate(ignoringOtherApps:true)
+                let allowed = CGRequestScreenCaptureAccess()
+                restoreDrawingWindows(snapshot)
+                guard allowed else {
+                    throw CaptureFailure.message("Разрешите запись экрана в настройках macOS и перезапустите Vihvater.")
+                }
+            }
+            if selectedMic != nil, AVCaptureDevice.authorizationStatus(for:.audio) != .authorized {
+                let snapshot = lowerDrawingWindows()
+                NSApp.activate(ignoringOtherApps:true)
+                let allowed = await AVCaptureDevice.requestAccess(for:.audio)
+                restoreDrawingWindows(snapshot)
+                guard allowed else {
+                    throw CaptureFailure.message("Разрешите доступ к микрофону в настройках macOS.")
+                }
             }
             closeSettings()
             let content = try await SCShareableContent.excludingDesktopWindows(false,onScreenWindowsOnly: false)
@@ -963,15 +1066,17 @@ final class App: NSObject, NSApplicationDelegate, NSWindowDelegate, NSPopoverDel
         setBusy(false); if isBoard { canvas?.makeKeyAndOrderFront(nil) } else { chooseTool(.cursor) }; toolbar?.orderFrontRegardless()
     }
     func alert(_ error: Error) {
-        let alert = NSAlert(error:error); alert.runModal()
+        _ = presentAlert(NSAlert(error:error))
     }
     @objc func quit() {
-        if busy { return }
+        if busy && recording { return } // Do not interrupt MP4 finalization.
+        if let panel = savePanel { panel.cancel(nil) }
         if recording { Task { await stopRecording(); NSApp.terminate(nil) } }
         else { NSApp.terminate(nil) }
     }
     func applicationShouldTerminate(_ sender: NSApplication) -> NSApplication.TerminateReply {
-        if busy { return .terminateCancel }
+        if busy && recording { return .terminateCancel }
+        if let panel = savePanel { panel.cancel(nil) }
         closeSettings()
         if recording {
             Task { await stopRecording(); sender.reply(toApplicationShouldTerminate: true) }
