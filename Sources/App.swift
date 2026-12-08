@@ -3,6 +3,7 @@ import AVFoundation
 import ScreenCaptureKit
 import CoreGraphics
 import CoreVideo
+import UniformTypeIdentifiers
 
 @MainActor
 final class App: NSObject, NSApplicationDelegate, NSWindowDelegate {
@@ -51,6 +52,8 @@ final class App: NSObject, NSApplicationDelegate, NSWindowDelegate {
         }
         monitor.target = self; monitor.action = #selector(changed(_:))
         microphone.target = self; microphone.action = #selector(changed(_:))
+        thickness = defaults.object(forKey: "thickness") == nil ? 4 : CGFloat(defaults.double(forKey: "thickness"))
+        smoothing = defaults.object(forKey: "smoothing") == nil ? 0.65 : CGFloat(defaults.double(forKey: "smoothing"))
         refreshDevices()
         start.target = self; start.action = #selector(toggleRecord)
         start.bezelStyle = .rounded
@@ -185,7 +188,7 @@ final class App: NSObject, NSApplicationDelegate, NSWindowDelegate {
         }
         let p = KeyPanel(contentRect: frame, styleMask: [.borderless], backing: .buffered, defer: false)
         p.setFrame(frame, display: true); p.level = .floating
-        p.isOpaque = board; p.backgroundColor = board ? .white : .clear
+        p.isOpaque = board; p.backgroundColor = board ? .white : NSColor.black.withAlphaComponent(0.01)
         p.hasShadow = false; p.isReleasedWhenClosed = false
         p.hidesOnDeactivate = false; p.collectionBehavior = [.canJoinAllSpaces,.fullScreenAuxiliary]
         let view = InkView(frame: CGRect(origin: .zero,size: frame.size))
@@ -199,7 +202,7 @@ final class App: NSObject, NSApplicationDelegate, NSWindowDelegate {
     }
 
     func createToolbar(screen: NSScreen) {
-        let p = KeyPanel(contentRect: CGRect(x: screen.visibleFrame.midX-340,y:screen.visibleFrame.maxY-55,width:680,height:54),
+        let p = KeyPanel(contentRect: CGRect(x: screen.visibleFrame.midX-400,y:screen.visibleFrame.maxY-70,width:800,height:54),
                         styleMask: [.titled,.utilityWindow,.nonactivatingPanel], backing: .buffered, defer: false)
         p.title = "Рисование"; p.level = .statusBar; p.hidesOnDeactivate = false
         p.isReleasedWhenClosed = false; p.collectionBehavior = [.canJoinAllSpaces,.fullScreenAuxiliary]
@@ -280,7 +283,7 @@ final class App: NSObject, NSApplicationDelegate, NSWindowDelegate {
                 throw CaptureFailure.message("Разрешите запись экрана в настройках macOS и перезапустите Vihvater.")
             }
             settings.orderOut(nil)
-            let content = try await SCShareableContent.excludingDesktopWindows(false,onScreenWindowsOnly: true)
+            let content = try await SCShareableContent.excludingDesktopWindows(false,onScreenWindowsOnly: false)
             let filter: SCContentFilter
             let config = SCStreamConfiguration()
             let source: CGSize
