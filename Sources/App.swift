@@ -56,6 +56,8 @@ final class App: NSObject, NSApplicationDelegate, NSWindowDelegate, NSPopoverDel
     private var resizeButton: NSButton?
     private var resizeMode = false
     private var brushLabel: NSTextField?
+    private var brushWidthSlider: NSSlider?
+    private var keyboardMonitor: Any?
     private var hueStrip: HueStrip?
     private var colorField: InkColorField?
     private var colorPreview: InkColorPreview?
@@ -85,7 +87,7 @@ final class App: NSObject, NSApplicationDelegate, NSWindowDelegate, NSPopoverDel
         }
         monitor.target = self; monitor.action = #selector(changed(_:))
         microphone.target = self; microphone.action = #selector(changed(_:))
-        thickness = defaults.object(forKey: "thickness") == nil ? 4 : CGFloat(defaults.double(forKey: "thickness"))
+        thickness = defaults.object(forKey: "thickness") == nil ? 4 : CGFloat(max(1,min(24,defaults.double(forKey: "thickness"))))
         smoothing = defaults.object(forKey: "smoothing") == nil ? 0.65 : CGFloat(defaults.double(forKey: "smoothing"))
         if let rgb = defaults.array(forKey: "boardPaper") as? [Double], rgb.count == 3,
            rgb.allSatisfy({ $0.isFinite && $0 >= 0 && $0 <= 1 }) {
@@ -173,10 +175,42 @@ final class App: NSObject, NSApplicationDelegate, NSWindowDelegate, NSPopoverDel
         redoItem.target = self; redoItem.keyEquivalentModifierMask = [.command,.shift]
         appMenu.addItem(withTitle: "Выход", action: #selector(quit), keyEquivalent: "q").target = self
         appMenuItem.submenu = appMenu; NSApp.mainMenu = main
+        // Local only: do not intercept bracket keys in other applications.
+        keyboardMonitor = NSEvent.addLocalMonitorForEvents(matching:[.keyDown,.flagsChanged]) { [weak self] event in
+            MainActor.assumeIsolated {
+                guard let self = self else { return event }
+                if event.type == .flagsChanged {
+                    self.ink?.updateModifiers(event.modifierFlags)
+                    return event
+                }
+                guard !self.busy,!self.settingsPopover.isShown,
+                      self.brushOptionsPanel?.isVisible != true,
+                      self.selector == nil,self.currentTool != .cursor,
+                      let w = event.window ?? NSApp.keyWindow,
+                      w === self.canvas || w === self.toolbar,
+                      !(w.firstResponder is NSTextView),
+                      event.modifierFlags.intersection([.command,.control,.option,.shift]).isEmpty
+                else { return event }
+                // US physical bracket positions also work on Russian layouts.
+                let key = event.charactersIgnoringModifiers
+                if key == "[" || event.keyCode == 33 { self.adjustBrushWidth(-1); return nil }
+                if key == "]" || event.keyCode == 30 { self.adjustBrushWidth(1); return nil }
+                return event
+            }
+        }
         NotificationCenter.default.addObserver(self, selector: #selector(displayChanged), name: NSApplication.didChangeScreenParametersNotification, object: nil)
         if let screen = selectedScreen { createToolbar(screen: screen) }
     }
 
+    func applicationDidResignActive(_ notification: Notification) {
+        ink?.updateModifiers([])
+    }
+    func applicationDidBecomeActive(_ notification: Notification) {
+        ink?.updateModifiers(NSEvent.modifierFlags)
+    }
+    func applicationWillTerminate(_ notification: Notification) {
+        if let monitor = keyboardMonitor { NSEvent.removeMonitor(monitor); keyboardMonitor = nil }
+    }
     @objc func refreshDevices() {
         guard !recording && !busy else { return }
         stopMicPreview()
@@ -323,7 +357,7 @@ final class App: NSObject, NSApplicationDelegate, NSWindowDelegate, NSPopoverDel
         toolbar?.orderOut(nil); toolbar = nil
         toolControl = nil; paperWell = nil; sizeMenu = nil; recordButton = nil; pressureToggle = nil; settingsButton = nil; openButton = nil
         ink = nil; region = nil
-        boardSizeLabel = nil; resizeButton = nil; brushLabel = nil; smoothLabel = nil
+        boardSizeLabel = nil; resizeButton = nil; brushLabel = nil; brushWidthSlider = nil; smoothLabel = nil
         hueStrip = nil; colorField = nil; colorPreview = nil; opacitySlider = nil; opacityLabel = nil
     }
     private func hideCanvas() {
@@ -442,7 +476,7 @@ final class App: NSObject, NSApplicationDelegate, NSWindowDelegate, NSPopoverDel
         p.contentView = view
         ink = view; canvas = p
         p.ignoresMouseEvents = !board
-        if board { p.makeKeyAndOrderFront(nil) } else { p.orderFrontRegardless() }
+        if board { p.makeKeyAndOrderFront(nil); p.makeFirstResponder(view) } else { p.orderFrontRegardless() }
         closeSettings()
         toolbar?.orderOut(nil)
         createToolbar(screen: screen)
@@ -639,7 +673,8 @@ final class App: NSObject, NSApplicationDelegate, NSWindowDelegate, NSPopoverDel
         let primary = row([tools,palette])
         primary.setCustomSpacing(12,after:tools)
         let actions = row([undoButton,redoButton,clearButton,config,record])
-        let width = slider(Double(thickness),1,24,#selector(widthChanged(_:)),"Толщина",72)
+        let width = slider(Double(thickness),1,24,#selector(widthChanged(_:)),"Толщина · [ уменьшить / ] увеличить",72)
+        brushWidthSlider = width
         let widthValue = label(strokeWidthText()); widthValue.widthAnchor.constraint(equalToConstant:59).isActive = true; brushLabel = widthValue
         widthValue.toolTip = "Размер в пунктах: максимальный диаметр чернил, широкая грань маркера или диаметр ластика"
         let smooth = slider(Double(smoothing)*100,0,100,#selector(smoothChanged(_:)),"Сглаживание",72)
@@ -661,7 +696,7 @@ final class App: NSObject, NSApplicationDelegate, NSWindowDelegate, NSPopoverDel
             sizes.heightAnchor.constraint(equalToConstant:ToolbarStyle.height).isActive = true
             sizes.addItems(withTitles:["Формат","16:9","4:3","1:1","Свободный размер"])
             sizes.target = self; sizes.action = #selector(sizeChanged(_:)); sizeMenu = sizes
-            let resize = button("Размер","arrow.up.left.and.arrow.down.right",#selector(toggleBoardResize),"Свободный размер: Option + край / угол")
+            let resize = button("Размер","arrow.up.left.and.arrow.down.right",#selector(toggleBoardResize),"⌥ + край / угол — свободный размер; ⌥⇧ — сохранение пропорций")
             resize.setButtonType(.pushOnPushOff); resizeButton = resize
             let sizeLabel = label("—"); boardSizeLabel = sizeLabel
             boardControls += [well,sizes,resize,sizeLabel,button("","xmark",#selector(closeBoard),"Закрыть холст")]
@@ -725,9 +760,18 @@ final class App: NSObject, NSApplicationDelegate, NSWindowDelegate, NSPopoverDel
         brushLabel?.stringValue = strokeWidthText()
         canvas?.ignoresMouseEvents = !isBoard && tool == .cursor
         if !isBoard && tool != .cursor { canvas?.orderFrontRegardless() }
+        ink?.updateCursorUnderPointer()
     }
     @objc func toolChanged(_ sender: NSSegmentedControl) {
-        chooseTool(DrawingTool(rawValue: sender.selectedSegment) ?? .inkBrush)
+        let selected = DrawingTool(rawValue:sender.selectedSegment) ?? .inkBrush
+        chooseTool(selected)
+        if selected != .cursor {
+            // Drawing tools deliberately take keyboard focus when chosen.
+            NSApp.activate(ignoringOtherApps:true)
+            canvas?.makeKey()
+            if let ink = ink { canvas?.makeFirstResponder(ink) }
+            ink?.updateCursorUnderPointer()
+        }
     }
     @objc func pressureChanged(_ sender: NSButton) {
         pressureEnabled = sender.state == .on
@@ -739,10 +783,21 @@ final class App: NSObject, NSApplicationDelegate, NSWindowDelegate, NSPopoverDel
         let diameter = Double(currentTool.nominalDiameter(thickness))
         return String(format:"%.1f пт",diameter)
     }
-    @objc func widthChanged(_ sender: NSSlider) {
-        thickness = CGFloat(sender.doubleValue); ink?.thickness = thickness
-        defaults.set(sender.doubleValue,forKey:"thickness")
+    private func setBrushWidth(_ value: CGFloat) {
+        thickness = max(1,min(24,value))
+        brushWidthSlider?.doubleValue = Double(thickness)
+        ink?.thickness = thickness
+        defaults.set(Double(thickness),forKey:"thickness")
         brushLabel?.stringValue = strokeWidthText()
+        ink?.updateCursorUnderPointer()
+    }
+    private func adjustBrushWidth(_ direction: CGFloat) {
+        // Photoshop-style steps: finer at small sizes, larger at wide sizes.
+        let step: CGFloat = thickness < 8 ? 1 : 2
+        setBrushWidth(thickness+direction*step)
+    }
+    @objc func widthChanged(_ sender: NSSlider) {
+        setBrushWidth(CGFloat(sender.doubleValue))
     }
     @objc func smoothChanged(_ sender: NSSlider) { smoothing = CGFloat(sender.doubleValue/100); ink?.smoothing = smoothing; defaults.set(sender.doubleValue/100,forKey:"smoothing"); smoothLabel?.stringValue = String(format:"%.0f%%",sender.doubleValue) }
     @objc func undo() { ink?.undoStroke() }

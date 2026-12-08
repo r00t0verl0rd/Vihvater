@@ -14,11 +14,17 @@ enum DrawingTool: Int {
 // the narrow edge is 24% as wide. The same geometry drives the cursor.
 private enum ChiselNib {
     static func corners(at p: CGPoint, width: CGFloat) -> [CGPoint] {
-        let q = CGFloat(1)/sqrt(CGFloat(2))
-        let a = width/2, b = width*0.12
-        return [(-a,-b),(a,-b),(a,b),(-a,b)].map { u,v in
-            CGPoint(x:p.x+q*(u+v),y:p.y+q*(-u+v))
+        let q: CGFloat = 0.7071067811865476
+        let a: CGFloat = width / 2
+        let b: CGFloat = width * 0.12
+        let offsets: [(CGFloat,CGFloat)] = [(-a,-b),(a,-b),(a,b),(-a,b)]
+        var result: [CGPoint] = []
+        for (u,v) in offsets {
+            let x: CGFloat = p.x + q * (u + v)
+            let y: CGFloat = p.y + q * (v - u)
+            result.append(CGPoint(x:x,y:y))
         }
+        return result
     }
 
     private static func cross(_ a: CGPoint,_ b: CGPoint,_ c: CGPoint) -> CGFloat {
@@ -88,18 +94,31 @@ final class InkView: NSView {
     var pressureSensitivity: CGFloat = 0.5
     var brushTrail: CGFloat = 0.45
     var allowWindowDrag = false { didSet {
-        if !allowWindowDrag { optionGeometry = false; geometryStart = nil; needsDisplay = true; window?.invalidateCursorRects(for:self) }
+        if !allowWindowDrag {
+            optionGeometry = false; geometryStart = nil
+            needsDisplay = true
+            refreshDrawingCursor()
+        }
     } }
     private var optionGeometry = false
-    private var geometryVisible: Bool { editingGeometry || optionGeometry }
-    override func flagsChanged(with event: NSEvent) {
-        let next = allowWindowDrag && event.modifierFlags.contains(.option)
+    private var geometryVisible: Bool { editingGeometry || optionGeometry || geometryStart != nil }
+    func updateModifiers(_ flags: NSEvent.ModifierFlags) {
+        let next = allowWindowDrag && flags.contains(.option)
         if next != optionGeometry {
-            optionGeometry = next; needsDisplay = true; window?.invalidateCursorRects(for:self)
+            optionGeometry = next
+            needsDisplay = true
+            window?.invalidateCursorRects(for:self)
         }
+        if geometryStart != nil { changeGeometry(keepingAspect:flags.contains(.shift)) }
+        updateCursorUnderPointer()
+    }
+    override func flagsChanged(with event: NSEvent) {
+        updateModifiers(event.modifierFlags)
         super.flagsChanged(with:event)
     }
-    var editingGeometry = false { didSet { if oldValue != editingGeometry { needsDisplay = true; window?.invalidateCursorRects(for:self) } } }
+    var editingGeometry = false { didSet {
+        if oldValue != editingGeometry { needsDisplay = true; refreshDrawingCursor() }
+    } }
     var onGeometryChange: (() -> Void)?
     var onGeometryEnd: (() -> Void)?
     private var geometryStart: (mouse: CGPoint, frame: CGRect, screen: CGRect, edges: Int)?
@@ -130,9 +149,68 @@ final class InkView: NSView {
         }
     }
     private var cachedCursor: NSCursor?
+    private var pointerTracking: NSTrackingArea?
+
+    override func updateTrackingAreas() {
+        if let old = pointerTracking { removeTrackingArea(old) }
+        let area = NSTrackingArea(rect:.zero,
+            options:[.activeAlways,.inVisibleRect,.mouseEnteredAndExited,.mouseMoved,.cursorUpdate],
+            owner:self,userInfo:nil)
+        pointerTracking = area
+        addTrackingArea(area)
+        super.updateTrackingAreas()
+    }
+    override func viewDidMoveToWindow() {
+        super.viewDidMoveToWindow()
+        window?.acceptsMouseMovedEvents = true
+        refreshDrawingCursor()
+    }
+    private func cursor(at point: CGPoint) -> NSCursor {
+        if geometryVisible {
+            let e = resizeEdges(at:point)
+            if e == 0 { return geometryStart == nil ? .openHand : .closedHand }
+            if e & 3 != 0 && e & 12 != 0 { return .crosshair }
+            return e & 3 != 0 ? .resizeLeftRight : .resizeUpDown
+        }
+        return drawingCursor()
+    }
+    // Never set the drawing cursor on the toolbar, a popover or another
+    // application's window. Track events independently of key-window status.
+    func updateCursorUnderPointer() {
+        guard let w = window,w.isVisible,!w.ignoresMouseEvents else { return }
+        let screenPoint = NSEvent.mouseLocation
+        let local = convert(w.convertPoint(fromScreen:screenPoint),from:nil)
+        guard bounds.contains(local),
+            NSWindow.windowNumber(at:screenPoint,belowWindowWithWindowNumber:0) == w.windowNumber else { return }
+        cursor(at:local).set()
+    }
     private func refreshDrawingCursor() {
         cachedCursor = nil
+        // Build now rather than waiting until the first cursor-rect update.
+        _ = drawingCursor()
         window?.invalidateCursorRects(for:self)
+        updateCursorUnderPointer()
+    }
+    private func pointerEvent(_ event: NSEvent) {
+        let next = allowWindowDrag && event.modifierFlags.contains(.option)
+        if next != optionGeometry {
+            optionGeometry = next
+            needsDisplay = true
+            window?.invalidateCursorRects(for:self)
+        }
+        // Tracking events carry the actual receiver even on non-key overlays.
+        guard let w = window,w.isVisible,!w.ignoresMouseEvents else { return }
+        let local = convert(event.locationInWindow,from:nil)
+        if bounds.contains(local) { cursor(at:local).set() }
+    }
+    override func mouseEntered(with event: NSEvent) { pointerEvent(event) }
+    override func mouseMoved(with event: NSEvent) { pointerEvent(event) }
+    override func cursorUpdate(with event: NSEvent) { pointerEvent(event) }
+    override func mouseExited(with event: NSEvent) {
+        // Leave the next window's cursor alone.
+        if geometryStart == nil && optionGeometry {
+            optionGeometry = false; needsDisplay = true; window?.invalidateCursorRects(for:self)
+        }
     }
     private func drawingCursor() -> NSCursor {
         if tool == .cursor { return .arrow }
@@ -142,10 +220,9 @@ final class InkView: NSView {
         let diameter = selectedTool.nominalDiameter(thickness)
         let radius = diameter/2
         let erasing = selectedTool == .eraser
-        let side = ceil(diameter + (erasing ? 8 : 32))
-        // AppKit cursor hot spots are measured from the top left. Draw in
-        // flipped coordinates so the ring center and contact point agree.
-        let center = CGPoint(x:radius+4,y:radius+(erasing ? 4 : 28))
+        let side = ceil(diameter + (erasing ? 8 : 30))
+        // Flipped drawing coordinates and top-left hot spot share an origin.
+        let center = CGPoint(x:radius+4,y:radius+(erasing ? 4 : 26))
         let image = NSImage(size:CGSize(width:side,height:side),flipped:true) { _ in
             func outline(_ path: NSBezierPath, fill: NSColor? = nil, width: CGFloat = 1) {
                 if let fill = fill { fill.setFill(); path.fill() }
@@ -173,7 +250,7 @@ final class InkView: NSView {
 
             // Place the small tool silhouette above/right of the ring so it
             // never covers the actual contact point or the newly drawn ink.
-            let origin = CGPoint(x:center.x+radius+2,y:center.y-radius-23)
+            let origin = CGPoint(x:center.x+radius+1,y:center.y-radius-22)
             func point(_ x: CGFloat,_ y: CGFloat) -> CGPoint {
                 CGPoint(x:origin.x+x,y:origin.y+y)
             }
@@ -227,7 +304,7 @@ final class InkView: NSView {
                 NSBezierPath(roundedRect:CGRect(x:x-4,y:y-4,width:8,height:8),xRadius:2,yRadius:2).fill()
             }
         }
-        let title = "Перетащите края или углы · внутри — перемещение" as NSString
+        let title = "⌥ края — размер · ⌥⇧ — пропорции · внутри — перемещение" as NSString
         let attrs: [NSAttributedString.Key:Any] = [.font:NSFont.systemFont(ofSize:13,weight:.medium),.foregroundColor:NSColor.white]
         let size = title.size(withAttributes:attrs)
         if bounds.width > size.width+30 {
@@ -237,23 +314,53 @@ final class InkView: NSView {
             title.draw(at:CGPoint(x:bubble.minX+12,y:bubble.minY+6),withAttributes:attrs)
         }
     }
-    private func changeGeometry() {
-        guard let start = geometryStart, let window = window else { return }
+    private func changeGeometry(keepingAspect: Bool) {
+        guard let start = geometryStart,let window = window else { return }
         let mouse = NSEvent.mouseLocation
-        let dx = mouse.x-start.mouse.x, dy = mouse.y-start.mouse.y
-        let f = start.frame, limit = start.screen
-        var l = f.minX,r = f.maxX,b = f.minY,t = f.maxY
-        if start.edges == 0 {
-            l = min(max(f.minX+dx,limit.minX),limit.maxX-f.width); r = l+f.width
-            b = min(max(f.minY+dy,limit.minY),limit.maxY-f.height); t = b+f.height
+        let dx = mouse.x-start.mouse.x,dy = mouse.y-start.mouse.y
+        let f = start.frame,limit = start.screen
+        let e = start.edges
+        var next = f
+        if e == 0 {
+            next.origin.x = min(max(f.minX+dx,limit.minX),limit.maxX-f.width)
+            next.origin.y = min(max(f.minY+dy,limit.minY),limit.maxY-f.height)
+        } else if keepingAspect {
+            // Keep the opposite corner (or opposite edge midpoint) fixed.
+            // Project corner motion onto the original diagonal. For an
+            // edge, the orthogonal dimension expands symmetrically.
+            let sx: CGFloat = e & 1 != 0 ? -1 : (e & 2 != 0 ? 1 : 0)
+            let sy: CGFloat = e & 4 != 0 ? 1 : (e & 8 != 0 ? -1 : 0)
+            let ax = sx < 0 ? f.maxX : (sx > 0 ? f.minX : f.midX)
+            let ay = sy < 0 ? f.maxY : (sy > 0 ? f.minY : f.midY)
+            let vx = sx*f.width,vy = sy*f.height
+            let lengthSquared = vx*vx+vy*vy
+            let requested = 1+(vx*dx+vy*dy)/max(1,lengthSquared)
+            let maxWidth = sx < 0 ? ax-limit.minX :
+                (sx > 0 ? limit.maxX-ax : 2*min(ax-limit.minX,limit.maxX-ax))
+            let maxHeight = sy < 0 ? ay-limit.minY :
+                (sy > 0 ? limit.maxY-ay : 2*min(ay-limit.minY,limit.maxY-ay))
+            let upper = max(0.01,min(maxWidth/f.width,maxHeight/f.height))
+            let lower = min(upper,max(240/f.width,160/f.height))
+            let scale = max(lower,min(upper,requested))
+            let width = f.width*scale,height = f.height*scale
+            let x = sx < 0 ? ax-width : (sx > 0 ? ax : ax-width/2)
+            let y = sy < 0 ? ay-height : (sy > 0 ? ay : ay-height/2)
+            next = CGRect(x:x,y:y,width:width,height:height)
+            // Do not round the two dimensions independently: preserve ratio.
         } else {
-            if start.edges & 1 != 0 { l = min(r-240,max(limit.minX,f.minX+dx)) }
-            if start.edges & 2 != 0 { r = max(l+240,min(limit.maxX,f.maxX+dx)) }
-            if start.edges & 4 != 0 { t = max(b+160,min(limit.maxY,f.maxY+dy)) }
-            if start.edges & 8 != 0 { b = min(t-160,max(limit.minY,f.minY+dy)) }
+            var l = f.minX,r = f.maxX,b = f.minY,t = f.maxY
+            if e & 1 != 0 { l = min(r-240,max(limit.minX,f.minX+dx)) }
+            if e & 2 != 0 { r = max(l+240,min(limit.maxX,f.maxX+dx)) }
+            if e & 4 != 0 { t = max(b+160,min(limit.maxY,f.maxY+dy)) }
+            if e & 8 != 0 { b = min(t-160,max(limit.minY,f.minY+dy)) }
+            next = CGRect(x:l,y:b,width:r-l,height:t-b).integral
         }
-        let next = CGRect(x:l,y:b,width:r-l,height:t-b).integral
-        if next != window.frame { window.setFrame(next,display:true); needsDisplay = true; onGeometryChange?() }
+        if next != window.frame {
+            window.setFrame(next,display:true)
+            needsDisplay = true
+            window.invalidateCursorRects(for:self)
+            onGeometryChange?()
+        }
     }
     var smoothing: CGFloat = 0.65
     var tool: DrawingTool = .inkBrush { didSet { refreshDrawingCursor() } }
@@ -424,11 +531,15 @@ final class InkView: NSView {
            let window = window, let screen = window.screen {
             optionGeometry = allowWindowDrag && event.modifierFlags.contains(.option)
             geometryStart = (NSEvent.mouseLocation,window.frame,screen.frame,resizeEdges(at:convert(event.locationInWindow,from:nil)))
+            window.makeFirstResponder(self)
             needsDisplay = true
+            pointerEvent(event)
             return
         }
         guard tool != .cursor else { return }
+        window?.makeKey()
         window?.makeFirstResponder(self)
+        pointerEvent(event)
         let p = convert(event.locationInWindow,from:nil)
         let color = tool == .marker ? ink.withAlphaComponent(ink.alphaComponent*0.35) : ink
         let stroke = Stroke(color:color,width:tool.nominalDiameter(thickness),
@@ -488,13 +599,28 @@ final class InkView: NSView {
         rebuildTail(stroke,finished:finishing)
     }
     override func mouseDragged(with event: NSEvent) {
-        if geometryStart != nil { changeGeometry(); return }
+        if geometryStart != nil {
+            changeGeometry(keepingAspect:event.modifierFlags.contains(.shift))
+            pointerEvent(event)
+            return
+        }
         guard let stroke = active else { return }
+        pointerEvent(event)
         append(event,to:stroke,finishing:false)
     }
     override func mouseUp(with event: NSEvent) {
-        if geometryStart != nil { changeGeometry(); geometryStart = nil; optionGeometry = allowWindowDrag && event.modifierFlags.contains(.option); needsDisplay = true; onGeometryEnd?(); return }
+        if geometryStart != nil {
+            changeGeometry(keepingAspect:event.modifierFlags.contains(.shift))
+            geometryStart = nil
+            optionGeometry = allowWindowDrag && event.modifierFlags.contains(.option)
+            needsDisplay = true
+            window?.invalidateCursorRects(for:self)
+            updateCursorUnderPointer()
+            onGeometryEnd?()
+            return
+        }
         guard let stroke = active else { return }
+        pointerEvent(event)
         append(event,to:stroke,finishing:true)
         // Completed paths are retained for undo, not the input samples.
         if !stroke.tail.isEmpty {
