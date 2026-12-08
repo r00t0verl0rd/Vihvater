@@ -26,6 +26,12 @@ final class InkView: NSView {
     private var renderPending=true
     private var inFlight=0
     private var drawableRetries=0
+    private var gpuFailurePending=false
+    private var gpuFailures=0
+    private let reportMetalTiming=ProcessInfo.processInfo.environment["VIHVATER_METAL_STATS"]=="1"
+    private var gpuSamples=0
+    private var gpuTotal=0.0
+    private var gpuWorst=0.0
     private var strokes:[MetalInkStroke]=[]
     private var undone:[MetalInkStroke]=[]
     private var active:MetalInkStroke?
@@ -67,13 +73,13 @@ final class InkView: NSView {
     // in-flight frames so an overloaded GPU cannot queue seconds of input.
     func requestRender() {
         renderPending=true
-        guard !renderScheduled,inFlight<2 else { return }
+        guard !renderScheduled,inFlight<2,!gpuFailurePending else { return }
         renderScheduled=true
         DispatchQueue.main.async { [weak self] in self?.renderIfNeeded() }
     }
     private func renderIfNeeded() {
         renderScheduled=false
-        guard renderPending,inFlight<2,let window=window,window.isVisible,
+        guard renderPending,inFlight<2,!gpuFailurePending,let window=window,window.isVisible,
               bounds.width>0,bounds.height>0 else { return }
         let backing=window.backingScaleFactor
         let size=CGSize(width:ceil(bounds.width*backing),height:ceil(bounds.height*backing))
@@ -90,10 +96,29 @@ final class InkView: NSView {
         renderPending=false
         let submitted=renderer.draw(layer:metalLayer,backing:backing,
             strokes:cleared?.strokes ?? strokes,active:active,hiddenHistory:cleared != nil,
-            paper:paper,geometry:geometryVisible) { [weak self] in
+            paper:paper,geometry:geometryVisible) { [weak self] success,gpuMS in
                 DispatchQueue.main.async {
                     guard let self=self else { return }
                     self.inFlight=max(0,self.inFlight-1)
+                    if self.reportMetalTiming && success && gpuMS>0 {
+                        self.gpuSamples+=1
+                        self.gpuTotal+=gpuMS
+                        self.gpuWorst=max(self.gpuWorst,gpuMS)
+                        if self.gpuSamples>=120 {
+                            NSLog("Vihvater Metal: mean %.2f ms, max %.2f ms / 120 GPU frames",
+                                  self.gpuTotal/Double(self.gpuSamples),self.gpuWorst)
+                            self.gpuSamples=0; self.gpuTotal=0; self.gpuWorst=0
+                        }
+                    }
+                    if !success { self.gpuFailurePending=true; self.renderPending=true }
+                    if self.gpuFailurePending {
+                        // Never reuse potentially incomplete mask/history
+                        // data. Drain already submitted commands first.
+                        guard self.inFlight==0 else { return }
+                        self.renderer.invalidateGPUCache()
+                        self.gpuFailurePending=false; self.gpuFailures+=1
+                        if self.gpuFailures>2 { return }
+                    } else if success { self.gpuFailures=0 }
                     if self.renderPending { self.requestRender() }
                 }
             }

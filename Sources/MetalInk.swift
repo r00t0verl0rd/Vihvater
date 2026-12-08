@@ -60,7 +60,9 @@ final class MetalInkStroke {
         let rect=CGRect(x:min(p.x,q.x)-margin,y:min(p.y,q.y)-margin,
                         width:abs(p.x-q.x)+2*margin,height:abs(p.y-q.y)+2*margin)
         // Keep undo copies and commit scissor as small as the actual stroke.
-        let pad=localPadding(radius:margin)+2
+        // Include the bilinear footprint of the half-resolution halo,
+        // even on a non-Retina screen.
+        let pad=localPadding(radius:margin)+4
         affectedBounds=affectedBounds.union(rect.insetBy(dx:-pad,dy:-pad))
     }
 }
@@ -76,6 +78,7 @@ final class MetalInkRenderer {
         var color: SIMD4<Float>
         var paper: SIMD4<Float>
         var flags: SIMD4<Float>
+        var activeRect: SIMD4<Float> = .zero
     }
     private struct Patch {
         let stroke: MetalInkStroke
@@ -88,6 +91,8 @@ final class MetalInkRenderer {
         let queue: MTLCommandQueue
         let coreStamp: MTLRenderPipelineState
         let haloStamp: MTLRenderPipelineState
+        let clearCore: MTLRenderPipelineState
+        let clearHalo: MTLRenderPipelineState
         let commit: MTLRenderPipelineState
         let erase: MTLRenderPipelineState
         let present: MTLRenderPipelineState
@@ -130,6 +135,8 @@ final class MetalInkRenderer {
             }
             coreStamp=try pipeline("ink_stamp_vertex","ink_core_fragment",.r8Unorm,blend:"max")
             haloStamp=try pipeline("ink_stamp_vertex","ink_halo_fragment",.rg8Unorm,blend:"max")
+            clearCore=try pipeline("ink_full_vertex","ink_clear_fragment",.r8Unorm)
+            clearHalo=try pipeline("ink_full_vertex","ink_clear_fragment",.rg8Unorm)
             commit=try pipeline("ink_full_vertex","ink_commit_fragment",.rgba8Unorm,blend:"over")
             erase=try pipeline("ink_full_vertex","ink_commit_fragment",.rgba8Unorm,blend:"erase")
             present=try pipeline("ink_full_vertex","ink_present_fragment",.bgra8Unorm)
@@ -192,26 +199,51 @@ final class MetalInkRenderer {
         clearTexture(nextHalo,command)
         return true
     }
-    private func region(for stroke:MetalInkStroke,in target:MTLTexture) -> MTLRegion? {
+    private func region(for stroke:MetalInkStroke,in target:MTLTexture,factor:CGFloat? = nil) -> MTLRegion? {
         let rect=stroke.affectedBounds
+        let pixelsPerPoint=factor ?? scale
         guard !rect.isNull,!rect.isEmpty else { return nil }
-        let x=max(0,Int(floor(rect.minX*scale)))
-        let y=max(0,Int(floor(rect.minY*scale)))
-        let right=min(target.width,Int(ceil(rect.maxX*scale)))
-        let bottom=min(target.height,Int(ceil(rect.maxY*scale)))
+        let x=max(0,Int(floor(rect.minX*pixelsPerPoint)))
+        let y=max(0,Int(floor(rect.minY*pixelsPerPoint)))
+        let right=min(target.width,Int(ceil(rect.maxX*pixelsPerPoint)))
+        let bottom=min(target.height,Int(ceil(rect.maxY*pixelsPerPoint)))
         guard right>x,bottom>y else { return nil }
         return MTLRegionMake2D(x,y,right-x,bottom-y)
+    }
+    private func clearMaskRegion(_ stroke:MetalInkStroke,target:MTLTexture,factor:CGFloat,
+                                 pipeline:MTLRenderPipelineState,command:MTLCommandBuffer) {
+        guard let rect=region(for:stroke,in:target,factor:factor) else { return }
+        // Large gestures can be cleared more efficiently using a load
+        // action instead of reading and overwriting almost every pixel.
+        if rect.size.width*rect.size.height>=target.width*target.height/2 {
+            clearTexture(target,command)
+            return
+        }
+        guard let encoder=command.makeRenderCommandEncoder(descriptor:pass(target,clear:false)) else { return }
+        encoder.setRenderPipelineState(pipeline)
+        encoder.setScissorRect(MTLScissorRect(x:rect.origin.x,y:rect.origin.y,
+            width:rect.size.width,height:rect.size.height))
+        encoder.drawPrimitives(type:.triangle,vertexStart:0,vertexCount:3)
+        encoder.endEncoding()
     }
     private func updateMask(_ stroke:MetalInkStroke,command:MTLCommandBuffer) {
         guard let mask=mask,let halo=halo else { return }
         let fresh=maskStroke !== stroke
-        if fresh { maskStroke=stroke; maskCount=0 }
+        if fresh {
+            if let previous=maskStroke {
+                clearMaskRegion(previous,target:mask,factor:scale,pipeline:gpu.clearCore,command:command)
+                if previous.effect>0 {
+                    clearMaskRegion(previous,target:halo,factor:scale/2,pipeline:gpu.clearHalo,command:command)
+                }
+            }
+            maskStroke=stroke; maskCount=0
+        }
         guard fresh || maskCount<stroke.segments.count else { return }
         let power=Float(stroke.power)
         let erase=stroke.tool == .eraser
         let stride=MemoryLayout<MetalInkSegment>.stride
         func stamp(_ target:MTLTexture,scale factor:CGFloat,isHalo:Bool) {
-            guard let encoder=command.makeRenderCommandEncoder(descriptor:pass(target,clear:fresh)) else { return }
+            guard let encoder=command.makeRenderCommandEncoder(descriptor:pass(target,clear:false)) else { return }
             encoder.setRenderPipelineState(isHalo ? gpu.haloStamp : gpu.coreStamp)
             var u=StampUniforms(surface:SIMD4(Float(target.width),Float(target.height),Float(factor),0),
                 effect:SIMD4(Float(stroke.ratio),Float(stroke.nearSigma),Float(stroke.farSigma),isHalo ? Float(stroke.padding) : 0),
@@ -306,11 +338,17 @@ final class MetalInkRenderer {
             for index in common..<strokes.count { commitStroke(strokes[index],command:command) }
         }
     }
+    func invalidateGPUCache() {
+        ink=nil; mask=nil; halo=nil
+        rendered.removeAll(keepingCapacity:true)
+        patches.removeAll(); patchBytes=0
+        maskStroke=nil; maskCount=0; scale=0
+    }
     // Called only on the main thread. The queue retains textures until GPU
     // execution completes; no waitUntilCompleted and no CPU pixel readback.
     func draw(layer:CAMetalLayer,backing:CGFloat,strokes:[MetalInkStroke],active:MetalInkStroke?,
               hiddenHistory:Bool,paper:NSColor?,geometry:Bool,
-              completed:@escaping @Sendable ()->Void) -> Bool {
+              completed:@escaping @Sendable (Bool,Double)->Void) -> Bool {
         let width=Int(layer.drawableSize.width),height=Int(layer.drawableSize.height)
         guard width>0,height>0,width<=16384,height<=16384,
               let drawable=layer.nextDrawable(),let command=gpu.queue.makeCommandBuffer() else { return false }
@@ -320,13 +358,22 @@ final class MetalInkRenderer {
               let ink=ink,let mask=mask,let halo=halo else { return false }
         reconcile(strokes,command:command)
         if let active=active { updateMask(active,command:command) }
-        let d=pass(drawable.texture,clear:true)
+        let d=pass(drawable.texture,clear:false)
+        // The fullscreen triangle covers the entire drawable.
+        d.colorAttachments[0].loadAction = .dontCare
         guard let encoder=command.makeRenderCommandEncoder(descriptor:d) else { return false }
         encoder.setRenderPipelineState(gpu.present)
         let background=Self.rgba(paper ?? NSColor.black.withAlphaComponent(0.01))
+        let activeRegion=active.flatMap { region(for:$0,in:ink) }
+        let activeRect:SIMD4<Float>
+        if let rect=activeRegion {
+            activeRect=SIMD4(Float(rect.origin.x),Float(rect.origin.y),
+                             Float(rect.origin.x+rect.size.width),Float(rect.origin.y+rect.size.height))
+        } else { activeRect = .zero }
         var u=CompositeUniforms(color:active?.color ?? .zero,
             paper:SIMD4(background.x*background.w,background.y*background.w,background.z*background.w,background.w),
-            flags:SIMD4(hiddenHistory ? 0:1,active == nil ? 0:1,active?.tool == .eraser ? 1:0,(active?.effect ?? 0)>0 ? 1:0))
+            flags:SIMD4(hiddenHistory ? 0:1,activeRegion == nil ? 0:1,active?.tool == .eraser ? 1:0,(active?.effect ?? 0)>0 ? 1:0),
+            activeRect:activeRect)
         encoder.setFragmentTexture(ink,index:0); encoder.setFragmentTexture(mask,index:1)
         encoder.setFragmentTexture(halo,index:2)
         encoder.setFragmentBytes(&u,length:MemoryLayout<CompositeUniforms>.stride,index:0)
@@ -343,7 +390,8 @@ final class MetalInkRenderer {
             if buffer.status == .error {
                 NSLog("Vihvater Metal command failed: %@",buffer.error?.localizedDescription ?? "unknown error")
             }
-            completed()
+            let elapsed=max(0,buffer.gpuEndTime-buffer.gpuStartTime)*1000
+            completed(buffer.status == .completed,elapsed)
         }
         command.commit()
         return true

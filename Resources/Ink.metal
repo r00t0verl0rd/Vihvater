@@ -9,7 +9,13 @@ struct StampVertex {
     float4 position [[position]];
     float4 a [[flat]];
     float4 b [[flat]];
+    // Segment direction in nib coordinates, length and taper slope.
+    float4 metric [[flat]];
 };
+static float2 nibMetric(float2 p,float ratio) {
+    constexpr float q=0.70710678118;
+    return ratio>=0.9999 ? p : float2((p.x-p.y)*q,(p.x+p.y)*q/ratio);
+}
 vertex StampVertex ink_stamp_vertex(uint vertexID [[vertex_id]],
                                    uint instanceID [[instance_id]],
                                    constant Segment *segments [[buffer(0)]],
@@ -35,11 +41,12 @@ vertex StampVertex ink_stamp_vertex(uint vertexID [[vertex_id]],
     StampVertex out;
     out.position = float4(clip.x,-clip.y,0,1);
     out.a=s.a; out.b=s.b;
+    float2 ab=nibMetric(s.b.xy-s.a.xy,u.effect.x);
+    float len=length(ab);
+    float dr=s.b.z-s.a.z;
+    float slope=abs(dr)<len ? dr*rsqrt(max(0.000001,len*len-dr*dr)) : 0.0;
+    out.metric=float4(ab/max(len,0.0001),len,slope);
     return out;
-}
-static float2 nibMetric(float2 p,float ratio) {
-    constexpr float q = 0.70710678118;
-    return float2((p.x-p.y)*q,(p.x+p.y)*q/ratio);
 }
 static float falloff(float distance,float sigma,float strength) {
     if (sigma <= 0.0 || strength <= 0.0) return 0.0;
@@ -53,27 +60,35 @@ static float2 nibGeometry(StampVertex in,constant StampUniforms &u) {
     float ratio=u.effect.x;
     float2 p=in.position.xy/u.surface.z;
     float2 pa=nibMetric(p-in.a.xy,ratio);
-    float2 ab=nibMetric(in.b.xy-in.a.xy,ratio);
-    float len=length(ab);
+    float2 axis=in.metric.xy;
+    float len=in.metric.z;
     float dr=in.b.z-in.a.z;
     float t=0.0;
     if (len>0.0001) {
         if (abs(dr)>=len) { t=dr>0.0?1.0:0.0; }
         else {
-            float2 axis=ab/len;
             float along=dot(pa,axis);
-            float across=length(pa-axis*along);
-            t=clamp((along+dr*across/sqrt(max(0.000001,len*len-dr*dr)))/len,0.0,1.0);
+            // Constant-radius tools need no perpendicular distance or
+            // taper correction (the eraser and ordinary mouse strokes).
+            float correction=0.0;
+            if (abs(dr)>0.00001) {
+                float across=abs(pa.x*axis.y-pa.y*axis.x);
+                correction=in.metric.w*across;
+            }
+            t=clamp((along+correction)/len,0.0,1.0);
         }
     }
     else { t=dr>0.0?1.0:0.0; }
-    float2 delta=pa-ab*t;
+    float2 delta=pa-axis*(len*t);
     float radial=length(delta);
-    float2 normal=radial>0.0001?delta/radial:float2(1,0);
-    float gradient=length(float2(normal.x,normal.y/ratio));
     float radius=mix(in.a.z,in.b.z,t);
-    float g=max(1.0,gradient);
-    return float2((radial-radius)/g,radius/g);
+    if (ratio>=0.9999) return float2(radial-radius,radius);
+    float2 normal=radial>0.0001?delta/radial:float2(1,0);
+    float g=max(1.0,length(float2(normal.x,normal.y/ratio)));
+    // Keep the true elliptical contour, but use an area-equivalent
+    // radius for glow. A changing edge normal must not make the halo
+    // flare at corners or on the sides of the very same nib.
+    return float2((radial-radius)/g,radius*sqrt(ratio));
 }
 fragment float4 ink_core_fragment(StampVertex in [[stage_in]],
                                   constant StampUniforms &u [[buffer(1)]]) {
@@ -99,8 +114,11 @@ fragment float4 ink_halo_fragment(StampVertex in [[stage_in]],
     float farEnergy=radius/(radius+farSigma);
     float xn=max(0.0,distance)/nearSigma;
     float xf=max(0.0,distance)/farSigma;
-    float near=exp(-0.5*xn*xn)*(1.0-smoothstep(2.5,3.5,xn))*u.strength.x*nearEnergy;
-    float far=exp(-0.5*xf*xf)*(1.0-smoothstep(2.5,3.5,xf))*u.strength.y*farEnergy;
+    // A soft edge diffusion profile: the steepest fall is next to the
+    // ink rather than an overly bright flat shoulder. exp2 is efficient
+    // on Metal hardware. Smooth finite support avoids a rectangular rim.
+    float near=exp2(-0.72134752*xn*xn-0.34*xn)*(1.0-smoothstep(2.5,3.5,xn))*u.strength.x*nearEnergy;
+    float far=exp2(-0.72134752*xf*xf-0.22*xf)*(1.0-smoothstep(2.5,3.5,xf))*u.strength.y*farEnergy;
     return float4(near,far,0,0);
 }
 struct FullVertex { float4 position [[position]]; };
@@ -108,7 +126,10 @@ vertex FullVertex ink_full_vertex(uint vid [[vertex_id]]) {
     const float2 p[3]={float2(-1,-1),float2(3,-1),float2(-1,3)};
     return {float4(p[vid],0,1)};
 }
-struct CompositeUniforms { float4 color; float4 paper; float4 flags; };
+struct CompositeUniforms { float4 color; float4 paper; float4 flags; float4 activeRect; };
+fragment float4 ink_clear_fragment(FullVertex in [[stage_in]]) {
+    return float4(0);
+}
 static float4 strokeSource(float2 pixel,texture2d<float,access::read> core,
                            texture2d<float,access::sample> halo,
                            constant CompositeUniforms &u) {
@@ -135,7 +156,8 @@ fragment float4 ink_present_fragment(FullVertex in [[stage_in]],
                                     constant CompositeUniforms &u [[buffer(0)]]) {
     uint2 xy=uint2(in.position.xy);
     float4 base=u.flags.x>0.5?ink.read(xy):float4(0);
-    if(u.flags.y>0.5) {
+    if(u.flags.y>0.5 && all(in.position.xy>=u.activeRect.xy) &&
+       all(in.position.xy<u.activeRect.zw)) {
         float4 src=strokeSource(in.position.xy,core,halo,u);
         base=u.flags.z>0.5?base*(1.0-src.a):src+base*(1.0-src.a);
     }
