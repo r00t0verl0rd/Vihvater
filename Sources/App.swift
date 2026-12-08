@@ -642,8 +642,8 @@ final class App: NSObject, NSApplicationDelegate, NSWindowDelegate, NSPopoverDel
         if let button = clearCanvasButton {
             if button.title != title {
                 button.title = title
-                button.image = NSImage(systemSymbolName:restore ? "arrow.uturn.backward" : "trash",accessibilityDescription:tip)
-                button.imagePosition = .imageLeading
+                button.image = isBoard ? nil : NSImage(systemSymbolName:restore ? "arrow.uturn.backward" : "trash",accessibilityDescription:tip)
+                button.imagePosition = isBoard ? .noImage : .imageLeading
                 button.toolTip = tip
             }
             button.isEnabled = canvas?.isVisible == true && !busy && ink?.canClearDrawing == true
@@ -669,7 +669,8 @@ final class App: NSObject, NSApplicationDelegate, NSWindowDelegate, NSPopoverDel
         resizeMode = false
         ink?.editingGeometry = false
         resizeButton?.title = "Размер"
-        resizeButton?.image = NSImage(systemSymbolName:"arrow.up.left.and.arrow.down.right",accessibilityDescription:"Размер и формат холста")
+        resizeButton?.image = nil
+        resizeButton?.imagePosition = .noImage
         resizeButton?.toolTip = "Размер и формат холста"
         rememberBoardSize()
     }
@@ -697,7 +698,8 @@ final class App: NSObject, NSApplicationDelegate, NSWindowDelegate, NSPopoverDel
         resizeMode = true
         ink.editingGeometry = true
         resizeButton?.title = "Готово"
-        resizeButton?.image = NSImage(systemSymbolName:"checkmark",accessibilityDescription:"Завершить изменение размера")
+        resizeButton?.image = nil
+        resizeButton?.imagePosition = .noImage
         resizeButton?.toolTip = "Завершить изменение размера холста"
         syncCanvasControls()
     }
@@ -820,7 +822,11 @@ final class App: NSObject, NSApplicationDelegate, NSWindowDelegate, NSPopoverDel
         let undoButton = button("","arrow.uturn.backward",#selector(undo),"Отмена (⌘Z)")
         let redoButton = button("","arrow.uturn.forward",#selector(redo),"Повтор")
         let clearButton = button("Очистить","trash",#selector(clear),"Очистить холст / слой рисунка")
-        clearButton.widthAnchor.constraint(greaterThanOrEqualToConstant:94).isActive = true
+        if isBoard {
+            clearButton.image = nil
+            clearButton.imagePosition = .noImage
+        }
+        clearButton.widthAnchor.constraint(greaterThanOrEqualToConstant:isBoard ? 78 : 94).isActive = true
         let config = button("","gearshape",#selector(showSettings),"Настройки записи"); settingsButton = config
         let record = RecordToolbarButton(title:recording ? "Стоп" : "Запись",target:self,action:#selector(toggleRecord))
         record.isBordered = false
@@ -851,7 +857,7 @@ final class App: NSObject, NSApplicationDelegate, NSWindowDelegate, NSPopoverDel
             let open = button(isBoard ? "Открыть" : "Выбрать",isBoard ? "rectangle" : "viewfinder",#selector(toggleCanvas),isBoard ? "Открыть холст" : "Выбрать область экрана")
             open.widthAnchor.constraint(equalToConstant:90).isActive = true
             openButton = open
-            boardControls.append(open)
+            if !isBoard { boardControls.append(open) }
         }
         if isBoard {
             let well = PaletteTargetButton(title:"Фон",target:self,action:#selector(togglePaperPalette(_:)))
@@ -864,8 +870,11 @@ final class App: NSObject, NSApplicationDelegate, NSWindowDelegate, NSPopoverDel
             paperButton = well
             let resize = button(resizeMode ? "Готово" : "Размер",resizeMode ? "checkmark" : "arrow.up.left.and.arrow.down.right",#selector(showCanvasSizeMenu),"Размер и формат холста")
             resizeButton = resize
-            resize.widthAnchor.constraint(equalToConstant:95).isActive = true
-            boardControls += [label("Фон"),well,resize,clearButton]
+            resize.image = nil
+            resize.imagePosition = .noImage
+            resize.widthAnchor.constraint(equalToConstant:76).isActive = true
+            boardControls += [well,resize,clearButton]
+            if let open = openButton { boardControls.append(open) }
         } else if isFullScreenMode {
             // The whole monitor needs no region/layer selection. Drawing is
             // activated by its tool; Cursor returns normal mouse interaction.
