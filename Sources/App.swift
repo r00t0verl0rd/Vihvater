@@ -1508,6 +1508,11 @@ final class App: NSObject, NSApplicationDelegate, NSWindowDelegate, NSPopoverDel
 @main
 struct Vihvater {
     @MainActor static func main() {
+        if CommandLine.arguments.contains("--test-ink") {
+            do { try MetalInkRenderer.runSelfTests() }
+            catch { fputs(error.localizedDescription+"\n",stderr); exit(1) }
+            return
+        }
         let app = NSApplication.shared
         let delegate = App()
         app.delegate = delegate

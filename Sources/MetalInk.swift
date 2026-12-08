@@ -570,4 +570,93 @@ final class MetalInkRenderer {
         command.commit()
         return true
     }
+    // Regression test entry point, used by CI and by --test-ink on a
+    // real Mac. Only the test reads pixels back or waits for GPU work.
+    static func runSelfTests() throws {
+        func check(_ condition:Bool,_ message:String) throws {
+            if !condition { throw CaptureFailure.message("Ink regression: "+message) }
+        }
+        let curve=MetalInkStroke(color:.white,tool:.inkBrush,width:12,bend:0,effect:0.6,pressureAllowed:true)
+        for point in [CGPoint(x:20,y:80),CGPoint(x:60,y:30),CGPoint(x:120,y:20)] {
+            curve.samples.append(MetalInkSample(point:point,radius:6))
+            curve.rebuildTail()
+        }
+        try check(curve.stable.isEmpty && curve.tail.count>10,"initial cubic tail")
+        curve.samples.append(MetalInkSample(point:CGPoint(x:180,y:60),radius:4))
+        curve.rebuildTail()
+        let prefix=curve.stable
+        try check(curve.committedCount==1 && !prefix.isEmpty,"stable prefix")
+        // The middle curved interval should contain positions off its
+        // straight chord: interpolating only line segments must fail.
+        let chordA=SIMD2<Float>(60,30),chordB=SIMD2<Float>(120,20)
+        let chord=chordB-chordA
+        let curved=curve.tail.contains { segment in
+            let q=SIMD2<Float>(segment.b.x,segment.b.y)
+            let v=q-chordA
+            return q.x>65 && q.x<115 && abs(v.x*chord.y-v.y*chord.x)>40
+        }
+        try check(curved,"cubic interpolation must bend between sparse input points")
+        curve.samples.append(MetalInkSample(point:CGPoint(x:195,y:105),radius:1))
+        curve.rebuildTail()
+        curve.rebuildTail(finished:true)
+        try check(curve.tail.isEmpty && curve.committedCount==4,"finished tail")
+        try check(zip(prefix,curve.stable).allSatisfy { pair in pair.0.a==pair.1.a && pair.0.b==pair.1.b },
+                  "committed segments must not move")
+        let last=curve.stable.last?.b
+        try check(last?.x==195 && last?.y==105 && last?.z==1,"endpoint and pressure")
+        let g=Gaussian(near:5,far:16,scale:1)
+        let near=g.weights.x+2*g.taps.reduce(Float(0)) { $0+$1.y }
+        let far=g.weights.y+2*g.taps.reduce(Float(0)) { $0+$1.w }
+        try check(abs(near-1)<0.00001 && abs(far-1)<0.00001,"normalized Gaussian weights")
+        let eraserKernel=Gaussian(near:4,far:0,scale:1)
+        try check(eraserKernel.weights.y==0 && eraserKernel.taps.allSatisfy { $0.w==0 },"eraser single blur")
+        print("Ink geometry and Gaussian tests passed.")
+        guard MTLCreateSystemDefaultDevice() != nil else {
+            print("Metal GPU unavailable; offscreen test skipped.")
+            return
+        }
+        let renderer=try MetalInkRenderer()
+        guard let command=renderer.gpu.queue.makeCommandBuffer(),
+              renderer.ensureTextures(width:256,height:256,backing:1,command:command),
+              let image=renderer.ink else {
+            throw CaptureFailure.message("Ink regression: GPU allocation")
+        }
+        let size=256,row=size*4,bytes=row*size
+        guard let buffer=renderer.device.makeBuffer(length:bytes*3,options:.storageModeShared) else {
+            throw CaptureFailure.message("Ink regression: readback allocation")
+        }
+        func snapshot(_ slot:Int) throws {
+            guard let blit=command.makeBlitCommandEncoder() else {
+                throw CaptureFailure.message("Ink regression: readback encoder")
+            }
+            blit.copy(from:image,sourceSlice:0,sourceLevel:0,sourceOrigin:MTLOrigin(x:0,y:0,z:0),
+                sourceSize:MTLSize(width:size,height:size,depth:1),to:buffer,
+                destinationOffset:slot*bytes,destinationBytesPerRow:row,destinationBytesPerImage:bytes)
+            blit.endEncoding()
+        }
+        let dot=MetalInkStroke(color:.white,tool:.inkBrush,width:12,bend:0,effect:0.6,pressureAllowed:false)
+        let center=CGPoint(x:64,y:64)
+        dot.samples=[MetalInkSample(point:center,radius:6)]
+        dot.rebuildTail(finished:true)
+        renderer.commitStroke(dot,command:command)
+        try snapshot(0)
+        let eraser=MetalInkStroke(color:NSColor.black.withAlphaComponent(0.5),tool:.eraser,width:20,bend:0,effect:0,pressureAllowed:false)
+        eraser.add(from:center,radius:10,to:center,radius:10)
+        renderer.commitStroke(eraser,command:command)
+        try snapshot(1)
+        try check(renderer.restoreLast(command:command),"GPU history patch")
+        try snapshot(2)
+        command.commit()
+        command.waitUntilCompleted()
+        try check(command.status == .completed,"GPU command: "+(command.error?.localizedDescription ?? "unknown"))
+        let data=buffer.contents().assumingMemoryBound(to:UInt8.self)
+        func alpha(_ x:Int,_ y:Int,_ slot:Int)->Int { Int(data[slot*bytes+y*row+x*4+3]) }
+        try check(alpha(64,64,0)>=250,"opaque center")
+        let haloLeft=alpha(51,64,0),haloRight=alpha(76,64,0)
+        try check(haloLeft>0 && haloLeft<200 && abs(haloLeft-haloRight)<=3,"symmetric soft halo")
+        try check(abs(alpha(64,64,1)-128)<=2,"50 percent eraser")
+        try check(alpha(64,64,2)==alpha(64,64,0),"undo restores pixels")
+        print("Metal offscreen halo, eraser and undo tests passed.")
+    }
+
 }
