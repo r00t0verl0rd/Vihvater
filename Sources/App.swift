@@ -23,6 +23,10 @@ final class App: NSObject, NSApplicationDelegate, NSWindowDelegate, NSPopoverDel
     let mode = NSPopUpButton(), monitor = NSPopUpButton(), microphone = NSPopUpButton()
     let resolution = NSPopUpButton(), fps = NSPopUpButton(), bitrate = NSPopUpButton()
     private let compression = NSPopUpButton()
+    private let container = NSPopUpButton()
+    private let codec = NSPopUpButton()
+    private var selectedContainer: VideoContainer { VideoContainer(rawValue:container.indexOfSelectedItem) ?? .mp4 }
+    private var selectedCodec: VideoCodec { VideoCodec(rawValue:codec.indexOfSelectedItem) ?? .hevc }
     private let resolutionPercentages = [100,75,50,40,20]
     private let videoBitrates: [Int?] = [800000,2000000,4000000,8000000,nil]
     private var compressionMode: VideoCompression { VideoCompression(rawValue:compression.indexOfSelectedItem) ?? .fast }
@@ -130,18 +134,27 @@ final class App: NSObject, NSApplicationDelegate, NSWindowDelegate, NSPopoverDel
         fps.addItems(withTitles: ["15","24","30","60"])
         bitrate.addItems(withTitles: ["0.8 Мбит/с","2 Мбит/с","4 Мбит/с","8 Мбит/с","Автоматический"])
         compression.addItems(withTitles: VideoCompression.allCases.map { $0.title })
-        compression.toolTip = "Без сжатия — исходные видеокадры в MOV; большой расход диска. Остальные режимы — HEVC в MP4."
-        bitrate.toolTip = "Автоматический — битрейт выбирает кодировщик HEVC; ручной — целевой средний битрейт"
+        container.addItems(withTitles:VideoContainer.allCases.map { $0.title })
+        codec.addItems(withTitles:VideoCodec.allCases.map { $0.title })
+        container.autoenablesItems = false
+        compression.toolTip = "Интервал ключевых кадров и переупорядочивание для HEVC и H.264"
+        codec.toolTip = "ProRes 422 и несжатое видео требуют MOV"
+        bitrate.toolTip = "Автоматический — битрейт выбирает кодировщик; ручной — целевой средний битрейт"
         resolution.toolTip = "Процент исходной ширины и высоты, с сохранением пропорций"
         // Old resolution stored an index into absolute height presets.
         // Never reinterpret that index as a percentage.
         defaults.removeObject(forKey:"resolution")
-        for (control,key,fallback) in [(mode,"mode",0),(resolution,"resolutionScaleIndex",0),(fps,"fps",2),(bitrate,"bitrate",1),(compression,"compressionMode",0)] {
+        if defaults.object(forKey:"videoCodec") == nil && defaults.integer(forKey:"compressionMode") == 3 {
+            defaults.set(VideoCodec.uncompressed.rawValue,forKey:"videoCodec")
+            defaults.set(VideoContainer.mov.rawValue,forKey:"videoContainer")
+            defaults.set(VideoCompression.fast.rawValue,forKey:"compressionMode")
+        }
+        for (control,key,fallback) in [(mode,"mode",0),(resolution,"resolutionScaleIndex",0),(fps,"fps",2),(bitrate,"bitrate",1),(compression,"compressionMode",0),(container,"videoContainer",0),(codec,"videoCodec",0)] {
             let index = defaults.object(forKey: key) == nil ? fallback : defaults.integer(forKey: key)
             control.selectItem(at: max(0,min(control.numberOfItems-1,index)))
             control.target = self; control.action = #selector(changed(_:))
         }
-        bitrate.isEnabled = !compressionMode.isUncompressed
+        syncVideoSettings()
         currentTool = isBoard ? .inkBrush : .cursor
         monitor.target = self; monitor.action = #selector(changed(_:))
         microphone.target = self; microphone.action = #selector(changed(_:))
@@ -194,7 +207,7 @@ final class App: NSObject, NSApplicationDelegate, NSWindowDelegate, NSPopoverDel
         let heading = NSTextField(labelWithString: "Настройки записи")
         heading.font = .systemFont(ofSize: 19, weight: .semibold)
         stack.addArrangedSubview(heading)
-        for (label,control) in [("Режим",mode),("Монитор",monitor),("Микрофон",microphone),("Разрешение",resolution),("Кадры в секунду",fps),("Битрейт HEVC",bitrate),("Сжатие",compression)] {
+        for (label,control) in [("Режим",mode),("Монитор",monitor),("Микрофон",microphone),("Разрешение",resolution),("Кадры в секунду",fps),("Контейнер",container),("Кодек",codec),("Битрейт",bitrate),("Сжатие",compression)] {
             let title = NSTextField(labelWithString: label)
             title.widthAnchor.constraint(equalToConstant: 145).isActive = true
             control.widthAnchor.constraint(equalToConstant: 240).isActive = true
@@ -365,14 +378,30 @@ final class App: NSObject, NSApplicationDelegate, NSWindowDelegate, NSPopoverDel
         if recording { toggleRecord() }
         else if !busy { closeCanvas(); refreshDevices(); if let screen = selectedScreen { createToolbar(screen: screen) } }
     }
+    private func syncVideoSettings() {
+        let requiresMOV = selectedCodec.requiresMOV
+        if requiresMOV && selectedContainer != .mov { container.selectItem(at:VideoContainer.mov.rawValue) }
+        container.item(at:VideoContainer.mp4.rawValue)?.isEnabled = !requiresMOV
+        let enabled = !busy && !recording
+        bitrate.isEnabled = enabled && selectedCodec.supportsRateControl
+        compression.isEnabled = enabled && selectedCodec.supportsRateControl
+    }
     @objc func changed(_ sender: NSPopUpButton) {
-        for (control,key) in [(mode,"mode"),(resolution,"resolutionScaleIndex"),(fps,"fps"),(bitrate,"bitrate"),(compression,"compressionMode")] {
-            defaults.set(control.indexOfSelectedItem,forKey:key)
+        if sender === codec || sender === container {
+            syncVideoSettings()
+            defaults.set(selectedContainer.rawValue,forKey:"videoContainer")
+            defaults.set(selectedCodec.rawValue,forKey:"videoCodec")
+        } else {
+            // Only persist the setting that changed.
+            for (control,key) in [(mode,"mode"),(resolution,"resolutionScaleIndex"),(fps,"fps"),(bitrate,"bitrate"),(compression,"compressionMode")] where sender === control {
+                defaults.set(control.indexOfSelectedItem,forKey:key)
+            }
         }
-        if let s = selectedScreen { defaults.set(String(displayID(s)), forKey:"display") }
-        let i = microphone.indexOfSelectedItem - 1
-        defaults.set(microphones.indices.contains(i) ? microphones[i].uniqueID : "", forKey:"mic")
-        if sender === compression { bitrate.isEnabled = !busy && !recording && !compressionMode.isUncompressed }
+        if sender === monitor,let s = selectedScreen { defaults.set(String(displayID(s)),forKey:"display") }
+        if sender === microphone {
+            let i = microphone.indexOfSelectedItem-1
+            defaults.set(microphones.indices.contains(i) ? microphones[i].uniqueID : "",forKey:"mic")
+        }
         if sender === microphone { stopMicPreview(); updateMicControls() }
         if sender === mode || sender === monitor {
             closeCanvas()
@@ -1242,10 +1271,11 @@ final class App: NSObject, NSApplicationDelegate, NSWindowDelegate, NSPopoverDel
         guard savePanel == nil, !busy, !recording else { return }
         closeSettings()
         let panel = NSSavePanel()
-        let raw = compressionMode.isUncompressed
-        panel.allowedContentTypes = [raw ? .quickTimeMovie : .mpeg4Movie]
-        panel.nameFieldStringValue = "Vihvater-" + ISO8601DateFormatter().string(from:Date()).replacingOccurrences(of:":",with:"-") + (raw ? ".mov" : ".mp4")
-        if raw { panel.message = "Несжатое видео MOV может занимать сотни гигабайт в час. Звук остаётся AAC." }
+        let format = selectedContainer
+        panel.allowedContentTypes = [format == .mov ? .quickTimeMovie : .mpeg4Movie]
+        panel.nameFieldStringValue = "Vihvater-" + ISO8601DateFormatter().string(from:Date()).replacingOccurrences(of:":",with:"-") + "." + format.fileExtension
+        if selectedCodec == .uncompressed { panel.message = "Несжатое видео MOV может занимать сотни гигабайт в час. Звук остаётся AAC." }
+        else if selectedCodec == .proRes { panel.message = "ProRes 422 предназначен для монтажа и может занимать значительно больше места, чем HEVC." }
         panel.canCreateDirectories = true
         panel.title = "Сохранить запись Vihvater"
         panel.prompt = "Начать запись"
@@ -1279,8 +1309,8 @@ final class App: NSObject, NSApplicationDelegate, NSWindowDelegate, NSPopoverDel
     }
     func setBusy(_ value: Bool) {
         busy = value
-        for c in [mode,monitor,microphone,resolution,fps,bitrate,compression] { c.isEnabled = !value && !recording }
-        bitrate.isEnabled = !value && !recording && !compressionMode.isUncompressed
+        for c in [mode,monitor,microphone,resolution,fps,container,codec] { c.isEnabled = !value && !recording }
+        syncVideoSettings()
         stopItem.isEnabled = !value
         updateMicControls()
         settingsButton?.isEnabled = !value && !recording
@@ -1355,12 +1385,14 @@ final class App: NSObject, NSApplicationDelegate, NSWindowDelegate, NSPopoverDel
             config.width = w; config.height = h
             config.minimumFrameInterval = CMTime(value:1,timescale:Int32(frameRate))
             config.queueDepth = 3
-            config.pixelFormat = compressionMode.isUncompressed ? kCVPixelFormatType_32BGRA : kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange
+            let videoCodec = selectedCodec
+            let videoContainer = selectedContainer
+            config.pixelFormat = videoCodec.pixelFormat
             config.showsCursor = mode.indexOfSelectedItem != 0
             let deviceIndex = microphone.indexOfSelectedItem-1
             let device = microphones.indices.contains(deviceIndex) ? microphones[deviceIndex] : nil
             let r = Recorder(onFailure: { [weak self] _ in Task { @MainActor in if self?.recording == true { await self?.stopRecording() } } })
-            try await r.start(filter:filter,configuration:config,bitrate:videoBitrates[bitrate.indexOfSelectedItem],fps:frameRate,compression:compressionMode,microphone:device,gainDB:micGain.doubleValue,url:url)
+            try await r.start(filter:filter,configuration:config,bitrate:videoBitrates[bitrate.indexOfSelectedItem],fps:frameRate,container:videoContainer,codec:videoCodec,compression:compressionMode,microphone:device,gainDB:micGain.doubleValue,url:url)
             recorder = r; recording = true; started = Date()
             regionBorderView?.recording = true
             stopItem.title = "Остановить запись"; recordButton?.title = "Стоп"
@@ -1440,7 +1472,7 @@ final class App: NSObject, NSApplicationDelegate, NSWindowDelegate, NSPopoverDel
         _ = presentAlert(NSAlert(error:error))
     }
     @objc func quit() {
-        if busy && recording { return } // Do not interrupt MP4 finalization.
+        if busy && recording { return } // Do not interrupt video finalization.
         if let panel = savePanel { panel.cancel(nil) }
         if recording { Task { await stopRecording(); NSApp.terminate(nil) } }
         else { NSApp.terminate(nil) }

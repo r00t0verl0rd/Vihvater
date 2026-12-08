@@ -459,16 +459,22 @@ final class InkView: NSView {
         guard !pixels.isNull,!pixels.isEmpty else { return nil }
         let w = Int(pixels.width),h = Int(pixels.height)
         guard w > 0,h > 0,w <= historyBudget/4/h else { return nil }
-        // CGImage.cropping alone may retain the entire source bitmap.
-        // Copy only the affected pixels into a dedicated, bounded image.
-        guard let source = cachedInkImage ?? bitmap.makeImage(),
-              let crop = source.cropping(to:pixels),
-              let copy = CGContext(data:nil,width:w,height:h,bitsPerComponent:8,bytesPerRow:0,
+        // Copy the same top-down pixel rows as CGImage.cropping, directly
+        // from the RGBA bitmap. Do not snapshot the entire canvas just to
+        // save a small undo region.
+        guard let copy = CGContext(data:nil,width:w,height:h,bitsPerComponent:8,bytesPerRow:0,
                   space:bitmap.colorSpace ?? CGColorSpaceCreateDeviceRGB(),
-                  bitmapInfo:CGImageAlphaInfo.premultipliedLast.rawValue) else { return nil }
-        copy.setBlendMode(.copy)
-        copy.interpolationQuality = .none
-        copy.draw(crop,in:CGRect(x:0,y:0,width:w,height:h))
+                  bitmapInfo:bitmap.bitmapInfo.rawValue),
+              let src = bitmap.data,let dst = copy.data,
+              bitmap.bitsPerPixel == 32,copy.bitsPerPixel == 32 else { return nil }
+        bitmap.flush()
+        let offsetX = Int(pixels.minX)*4
+        let offsetY = Int(pixels.minY)
+        for row in 0..<h {
+            dst.advanced(by:row*copy.bytesPerRow).copyMemory(
+                from:src.advanced(by:(offsetY+row)*bitmap.bytesPerRow+offsetX),
+                byteCount:w*4)
+        }
         guard let image = copy.makeImage() else { return nil }
         return HistoryPatch(stroke:stroke,pixels:pixels,image:image,before:before)
     }
@@ -744,13 +750,17 @@ final class InkView: NSView {
             fillStroke(stroke,in:ctx)
             return
         }
-        let pixelScale = max(1,abs(ctx.convertToDeviceSpace(CGSize(width:1,height:0)).width))
-        if stroke.glow > 0,let (image,rect) = effectImage(stroke,clip:ctx.boundingBoxOfClipPath,backingScale:pixelScale,preview:preview) {
+        if stroke.glow > 0,let (image,rect) = effectImage(stroke,clip:ctx.boundingBoxOfClipPath,
+            backingScale:max(1,abs(ctx.convertToDeviceSpace(CGSize(width:1,height:0)).width)),preview:preview) {
             // Composite the mask and core once at the requested opacity.
             // Keep the vector core sharp at Retina resolution.
             ctx.setBlendMode(.normal)
-            ctx.setAlpha(stroke.color.alphaComponent)
-            ctx.beginTransparencyLayer(auxiliaryInfo:nil)
+            let opacity = stroke.color.alphaComponent
+            let needsLayer = opacity < 1
+            if needsLayer {
+                ctx.setAlpha(opacity)
+                ctx.beginTransparencyLayer(auxiliaryInfo:nil)
+            }
             ctx.saveGState()
             ctx.translateBy(x:rect.minX,y:rect.maxY)
             ctx.scaleBy(x:1,y:-1)
@@ -759,7 +769,7 @@ final class InkView: NSView {
             ctx.restoreGState()
             ctx.setFillColor(stroke.color.withAlphaComponent(1).cgColor)
             fillStroke(stroke,in:ctx)
-            ctx.endTransparencyLayer()
+            if needsLayer { ctx.endTransparencyLayer() }
         } else {
             // Low-memory fallback retains the sharp stroke/eraser without
             // allocating another blur surface.

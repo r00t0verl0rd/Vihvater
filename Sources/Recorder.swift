@@ -11,16 +11,45 @@ enum CaptureFailure: LocalizedError {
     var errorDescription: String? { if case let .message(s) = self { return s }; return nil }
 }
 
-// HEVC coding efficiency controls, separate from the average bitrate.
-// Fast preserves the existing low-latency, low-overhead recording mode.
+enum VideoContainer: Int, CaseIterable {
+    case mp4, mov
+    var title: String { self == .mp4 ? "MP4" : "MOV" }
+    var fileExtension: String { self == .mp4 ? "mp4" : "mov" }
+    var fileType: AVFileType { self == .mp4 ? .mp4 : .mov }
+}
+enum VideoCodec: Int, CaseIterable {
+    case hevc, h264, proRes, uncompressed
+    var title: String {
+        switch self {
+        case .hevc: return "HEVC / H.265"
+        case .h264: return "H.264 / AVC"
+        case .proRes: return "Apple ProRes 422"
+        case .uncompressed: return "Без сжатия"
+        }
+    }
+    var requiresMOV: Bool { self == .proRes || self == .uncompressed }
+    var supportsRateControl: Bool { self == .hevc || self == .h264 }
+    var pixelFormat: OSType {
+        supportsRateControl ? kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange : kCVPixelFormatType_32BGRA
+    }
+    var avCodec: AVVideoCodecType? {
+        switch self {
+        case .hevc: return .hevc
+        case .h264: return .h264
+        case .proRes: return .proRes422
+        case .uncompressed: return nil
+        }
+    }
+}
+
+// Interframe coding efficiency controls, separate from the average bitrate.
 enum VideoCompression: Int, CaseIterable {
-    case fast, balanced, strong, uncompressed
+    case fast, balanced, strong
     var title: String {
         switch self {
         case .fast: return "Быстрое"
         case .balanced: return "Сбалансированное"
         case .strong: return "Сильное"
-        case .uncompressed: return "Без сжатия"
         }
     }
     var keyFrameSeconds: Int {
@@ -28,11 +57,9 @@ enum VideoCompression: Int, CaseIterable {
         case .fast: return 2
         case .balanced: return 4
         case .strong: return 8
-        case .uncompressed: return 0
         }
     }
     var allowFrameReordering: Bool { self == .balanced || self == .strong }
-    var isUncompressed: Bool { self == .uncompressed }
 }
 
 // The stream and microphone callbacks share one serial queue. Only that queue
@@ -60,38 +87,44 @@ final class Recorder: NSObject, SCStreamOutput, SCStreamDelegate, AVCaptureAudio
     }
     private var target: URL?
     private var gain: Float = 1
+    private var frameDuration = CMTime(value:1,timescale:30)
 
     func start(filter: SCContentFilter, configuration: SCStreamConfiguration,
-               bitrate: Int?, fps: Int, compression: VideoCompression,
-               microphone: AVCaptureDevice?, gainDB: Double, url: URL) async throws {
-        let w = try AVAssetWriter(outputURL:url,fileType:compression.isUncompressed ? .mov : .mp4)
-        w.shouldOptimizeForNetworkUse = !compression.isUncompressed
+               bitrate: Int?, fps: Int, container: VideoContainer, codec: VideoCodec,
+               compression: VideoCompression, microphone: AVCaptureDevice?, gainDB: Double, url: URL) async throws {
+        guard !codec.requiresMOV || container == .mov else {
+            throw CaptureFailure.message("Выбранный кодек требует контейнер MOV.")
+        }
+        let w = try AVAssetWriter(outputURL:url,fileType:container.fileType)
+        // Avoid relocating the whole file when finalizing large local recordings.
+        // The resulting file remains playable after successful finalization.
+        w.shouldOptimizeForNetworkUse = false
         let v: AVAssetWriterInput
-        if compression.isUncompressed {
-            // Raw BGRA samples pass straight into a QuickTime track.
-            // MP4 does not support this general uncompressed passthrough.
-            v = AVAssetWriterInput(mediaType:.video,outputSettings:nil)
-        } else {
-            var properties: [String:Any] = [
-                AVVideoExpectedSourceFrameRateKey:fps,
-                AVVideoMaxKeyFrameIntervalKey:fps*compression.keyFrameSeconds,
-                AVVideoAllowFrameReorderingKey:compression.allowFrameReordering
-            ]
-            // Auto delegates rate control to the platform HEVC encoder.
-            if let bitrate = bitrate { properties[AVVideoAverageBitRateKey] = bitrate }
-            let settings: [String:Any] = [
-                AVVideoCodecKey:AVVideoCodecType.hevc,
+        if let avCodec = codec.avCodec {
+            var settings: [String:Any] = [
+                AVVideoCodecKey:avCodec,
                 AVVideoWidthKey:configuration.width,
                 AVVideoHeightKey:configuration.height,
                 AVVideoEncoderSpecificationKey:[
                     kVTVideoEncoderSpecification_EnableHardwareAcceleratedVideoEncoder as String:true
-                ],
-                AVVideoCompressionPropertiesKey:properties
+                ]
             ]
+            if codec.supportsRateControl {
+                var properties: [String:Any] = [
+                    AVVideoExpectedSourceFrameRateKey:fps,
+                    AVVideoMaxKeyFrameIntervalKey:fps*compression.keyFrameSeconds,
+                    AVVideoAllowFrameReorderingKey:compression.allowFrameReordering
+                ]
+                if let bitrate = bitrate { properties[AVVideoAverageBitRateKey] = bitrate }
+                settings[AVVideoCompressionPropertiesKey] = properties
+            }
             guard w.canApply(outputSettings:settings,forMediaType:.video) else {
-                throw CaptureFailure.message("HEVC недоступен для выбранных параметров.")
+                throw CaptureFailure.message("Кодек \(codec.title) недоступен для выбранных параметров.")
             }
             v = AVAssetWriterInput(mediaType:.video,outputSettings:settings)
+        } else {
+            // MOV permits uncompressed video samples without an encoder.
+            v = AVAssetWriterInput(mediaType:.video,outputSettings:nil)
         }
         v.expectsMediaDataInRealTime = true
         guard w.canAdd(v) else { throw CaptureFailure.message("Не удалось создать видеодорожку.") }
@@ -129,6 +162,7 @@ final class Recorder: NSObject, SCStreamOutput, SCStreamDelegate, AVCaptureAudio
         queue.sync {
             writer = w; video = v; audio = a; stream = sc; mic = session; target = url
             gain = Float(pow(10, max(0, min(18, gainDB)) / 20))
+            frameDuration = CMTime(value:1,timescale:Int32(fps))
         }
         do {
             try await sc.startCapture()
@@ -232,7 +266,7 @@ final class Recorder: NSObject, SCStreamOutput, SCStreamDelegate, AVCaptureAudio
                 if let frame = self.lastFrame, let last = self.lastVideoPTS,
                    let v = self.video, v.isReadyForMoreMediaData,
                    CMTimeCompare(stopTime, last) > 0 {
-                    var timing = CMSampleTimingInfo(duration: CMTime(value: 1, timescale: 30),
+                    var timing = CMSampleTimingInfo(duration: self.frameDuration,
                                                     presentationTimeStamp: stopTime,
                                                     decodeTimeStamp: .invalid)
                     var copy: CMSampleBuffer?
