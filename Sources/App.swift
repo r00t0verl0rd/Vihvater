@@ -66,6 +66,7 @@ final class App: NSObject, NSApplicationDelegate, NSWindowDelegate, NSPopoverDel
     private var selectedHue: CGFloat = 0.6
     private var recordButton: NSButton?
     private var isBoard: Bool { mode.indexOfSelectedItem == 0 }
+    private var isFullScreenMode: Bool { mode.indexOfSelectedItem == 2 }
     private var currentColor: NSColor { isBoard ? boardInk : overlayInk }
     var thickness: CGFloat = 4
     var currentTool: DrawingTool = .inkBrush
@@ -83,6 +84,7 @@ final class App: NSObject, NSApplicationDelegate, NSWindowDelegate, NSPopoverDel
             control.selectItem(at: max(0,min(control.numberOfItems-1,index)))
             control.target = self; control.action = #selector(changed(_:))
         }
+        currentTool = isBoard ? .inkBrush : .cursor
         monitor.target = self; monitor.action = #selector(changed(_:))
         microphone.target = self; microphone.action = #selector(changed(_:))
         thickness = defaults.object(forKey: "thickness") == nil ? 4 : CGFloat(max(1,min(24,defaults.double(forKey: "thickness"))))
@@ -304,12 +306,15 @@ final class App: NSObject, NSApplicationDelegate, NSWindowDelegate, NSPopoverDel
         defaults.set(microphones.indices.contains(i) ? microphones[i].uniqueID : "", forKey:"mic")
         if sender === microphone { stopMicPreview(); updateMicControls() }
         if sender === mode || sender === monitor {
-            closeCanvas(); updatePrepareTitle()
+            closeCanvas()
+            currentTool = isBoard ? .inkBrush : .cursor
+            updatePrepareTitle()
             if let screen = selectedScreen { createToolbar(screen: screen); showSettings() }
         }
     }
     func updatePrepareTitle() {
         prepare.title = ["Открыть холст", "Выбрать область", "Открыть инструменты"][max(0, mode.indexOfSelectedItem)]
+        prepare.isHidden = isFullScreenMode
     }
     private func closeSettings() { stopMicPreview(); if settingsPopover.isShown { settingsPopover.performClose(nil) } }
     @objc func showSettings() {
@@ -663,11 +668,11 @@ final class App: NSObject, NSApplicationDelegate, NSWindowDelegate, NSPopoverDel
             s.widthAnchor.constraint(equalToConstant:w).isActive = true
             s.heightAnchor.constraint(equalToConstant:ToolbarStyle.height).isActive = true; return s
         }
-        let labels = ["Чернила","Маркер","Ластик","Курсор"]
+        let labels = ["Чернила","Ластик","Курсор"]
         let tools = NSSegmentedControl(labels:labels,trackingMode:.selectOne,target:self,action:#selector(toolChanged(_:)))
         tools.controlSize = .large; tools.segmentStyle = .rounded
         tools.heightAnchor.constraint(equalToConstant:ToolbarStyle.height).isActive = true
-        for (i,symbol) in ["paintbrush.pointed.fill","highlighter","eraser","cursorarrow"].enumerated() {
+        for (i,symbol) in ["paintbrush.pointed.fill","eraser","cursorarrow"].enumerated() {
             if let image = NSImage(systemSymbolName:symbol,accessibilityDescription:labels[i]) {
                 tools.setImage(image,forSegment:i); tools.setLabel("",forSegment:i)
             }
@@ -707,16 +712,21 @@ final class App: NSObject, NSApplicationDelegate, NSWindowDelegate, NSPopoverDel
         let width = slider(Double(thickness),1,24,#selector(widthChanged(_:)),"Толщина · [ уменьшить / ] увеличить",72)
         brushWidthSlider = width
         let widthValue = label(strokeWidthText()); widthValue.widthAnchor.constraint(equalToConstant:59).isActive = true; brushLabel = widthValue
-        widthValue.toolTip = "Размер в пунктах: максимальный диаметр чернил, широкая грань маркера или диаметр ластика"
+        widthValue.toolTip = "Размер в пунктах: максимальный диаметр чернил или диаметр ластика"
         let pressure = NSButton(checkboxWithTitle:"Нажим",target:self,action:#selector(pressureChanged(_:)))
         pressure.controlSize = .large; pressure.state = pressureEnabled ? .on : .off; pressureToggle = pressure
         pressure.heightAnchor.constraint(equalToConstant:ToolbarStyle.height).isActive = true
         let adjustments = group("Кисть",[label("Размер"),width,widthValue,label("Плотность"),opacity,opacityValue,pressure])
-        let open = button(isBoard ? "Открыть" : "Выбрать",isBoard ? "rectangle" : "viewfinder",#selector(prepareCanvas),isBoard ? "Открыть / показать холст" : "Выбрать область / слой")
-        open.widthAnchor.constraint(equalToConstant:90).isActive = true
-        openButton = open
+        openButton = nil
+        closeCanvasButton = nil
         clearCanvasButton = clearButton
-        var boardControls:[NSView] = [open]
+        var boardControls:[NSView] = []
+        if !isFullScreenMode {
+            let open = button(isBoard ? "Открыть" : "Выбрать",isBoard ? "rectangle" : "viewfinder",#selector(prepareCanvas),isBoard ? "Открыть / показать холст" : "Выбрать область экрана")
+            open.widthAnchor.constraint(equalToConstant:90).isActive = true
+            openButton = open
+            boardControls.append(open)
+        }
         if isBoard {
             let well = NSColorWell(frame:.zero); well.color = boardPaper; well.target = self
             well.action = #selector(paperChanged(_:)); well.toolTip = "Цвет фона"
@@ -735,12 +745,16 @@ final class App: NSObject, NSApplicationDelegate, NSWindowDelegate, NSPopoverDel
             let close = button("Закрыть","xmark",#selector(closeBoard),"Закрыть холст")
             closeCanvasButton = close
             boardControls += [sizes,label("Фон"),well,resize,clearButton,close,sizeLabel]
+        } else if isFullScreenMode {
+            // The whole monitor needs no region/layer selection. Drawing is
+            // activated by its tool; Cursor returns normal mouse interaction.
+            boardControls.append(clearButton)
         } else {
             let close = button("Скрыть","eye.slash",#selector(hideOverlay),"Скрыть рисование")
             closeCanvasButton = close
             boardControls += [clearButton,close]
         }
-        let canvasControls = group(isBoard ? "Холст" : "Слой",boardControls)
+        let canvasControls = group(isBoard ? "Холст" : (isFullScreenMode ? "Экран" : "Область"),boardControls)
         // Keep all canvas controls in one contiguous group at every width.
         // On small displays use a third row rather than compressing controls.
         func requiredWidth(_ groups:[NSView]) -> CGFloat {
@@ -795,10 +809,23 @@ final class App: NSObject, NSApplicationDelegate, NSWindowDelegate, NSPopoverDel
         brushLabel?.stringValue = strokeWidthText()
         canvas?.ignoresMouseEvents = !isBoard && tool == .cursor
         if !isBoard && tool != .cursor { canvas?.orderFrontRegardless() }
+        updateBoardSizeLabel()
         ink?.updateCursorUnderPointer()
     }
     @objc func toolChanged(_ sender: NSSegmentedControl) {
         let selected = DrawingTool(rawValue:sender.selectedSegment) ?? .inkBrush
+        guard !busy, savePanel == nil, dialogDepth == 0 else {
+            sender.selectedSegment = currentTool.rawValue
+            return
+        }
+        if isFullScreenMode, selected != .cursor, canvas == nil {
+            guard let screen = selectedScreen else {
+                sender.selectedSegment = currentTool.rawValue
+                return
+            }
+            // Lazy full-screen overlay: no separate layer button needed.
+            openCanvas(on:screen,rect:nil)
+        }
         chooseTool(selected)
         if selected != .cursor {
             // Drawing tools deliberately take keyboard focus when chosen.

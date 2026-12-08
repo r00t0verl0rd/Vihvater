@@ -2,55 +2,11 @@ import AppKit
 import CoreGraphics
 
 enum DrawingTool: Int {
-    case inkBrush, marker, eraser, cursor
+    case inkBrush, eraser, cursor
 
     // A single width calculation for the rendered stroke, cursor and readout.
     func nominalDiameter(_ thickness: CGFloat) -> CGFloat {
-        thickness * (self == .marker || self == .eraser ? 4 : 1)
-    }
-}
-
-// A rigid 45-degree chisel nib. Its broad edge is the nominal width;
-// the narrow edge is 24% as wide. The same geometry drives the cursor.
-private enum ChiselNib {
-    static func corners(at p: CGPoint, width: CGFloat) -> [CGPoint] {
-        let q: CGFloat = 0.7071067811865476
-        let a: CGFloat = width / 2
-        let b: CGFloat = width * 0.12
-        let offsets: [(CGFloat,CGFloat)] = [(-a,-b),(a,-b),(a,b),(-a,b)]
-        var result: [CGPoint] = []
-        for (u,v) in offsets {
-            let x: CGFloat = p.x + q * (u + v)
-            let y: CGFloat = p.y + q * (v - u)
-            result.append(CGPoint(x:x,y:y))
-        }
-        return result
-    }
-
-    private static func cross(_ a: CGPoint,_ b: CGPoint,_ c: CGPoint) -> CGFloat {
-        (b.x-a.x)*(c.y-a.y)-(b.y-a.y)*(c.x-a.x)
-    }
-    // Convex hull of the nib at both ends of a short movement is its exact
-    // swept footprint. Every polygon winds the same way, so overlaps within
-    // a stroke are filled once, without dark seams or round caps.
-    static func sweep(_ path: CGMutablePath, from a: CGPoint, to b: CGPoint, width: CGFloat) {
-        let points = (corners(at:a,width:width)+corners(at:b,width:width)).sorted {
-            $0.x == $1.x ? $0.y < $1.y : $0.x < $1.x
-        }
-        var lower: [CGPoint] = [], upper: [CGPoint] = []
-        for p in points {
-            while lower.count >= 2 && cross(lower[lower.count-2],lower[lower.count-1],p) <= 0 { lower.removeLast() }
-            lower.append(p)
-        }
-        for p in points.reversed() {
-            while upper.count >= 2 && cross(upper[upper.count-2],upper[upper.count-1],p) <= 0 { upper.removeLast() }
-            upper.append(p)
-        }
-        let hull = Array(lower.dropLast())+Array(upper.dropLast())
-        guard let first = hull.first,hull.count >= 3 else { return }
-        path.move(to:first)
-        for p in hull.dropFirst() { path.addLine(to:p) }
-        path.closeSubpath()
+        thickness * (self == .eraser ? 4 : 1)
     }
 }
 
@@ -230,20 +186,9 @@ final class InkView: NSView {
             }
             // Exact nominal diameter in points; nothing is filled inside the
             // ring. At low pen pressure the actual ink can be narrower.
-            if selectedTool == .marker {
-                let nib = NSBezierPath()
-                let points = ChiselNib.corners(at:center,width:diameter)
-                if let first = points.first {
-                    nib.move(to:first)
-                    for p in points.dropFirst() { nib.line(to:p) }
-                    nib.close()
-                }
-                outline(nib,width:0.9)
-            } else {
-                let circle = NSBezierPath(ovalIn:CGRect(x:center.x-radius,y:center.y-radius,
-                                                        width:diameter,height:diameter))
-                outline(circle,width:0.9)
-            }
+            let circle = NSBezierPath(ovalIn:CGRect(x:center.x-radius,y:center.y-radius,
+                                                    width:diameter,height:diameter))
+            outline(circle,width:0.9)
             guard !erasing else { return true }
 
             // Place the small tool silhouette above/right of the ring so it
@@ -263,28 +208,17 @@ final class InkView: NSView {
             }
             let dark = NSColor(white:0.18,alpha:1)
             let light = NSColor(white:0.94,alpha:1)
-            if selectedTool == .inkBrush {
-                // Slanted handle, ferrule, and tapered curved bristles.
-                let handle = polygon([(9,9),(18,0.8),(21,3.8),(12,13)])
-                outline(handle,fill:dark,width:0.9)
-                let ferrule = polygon([(7.2,10.5),(10.2,8),(14.2,12),(11.6,15)])
-                outline(ferrule,fill:light,width:0.9)
-                let bristles = NSBezierPath()
-                bristles.move(to:point(7.5,12))
-                bristles.curve(to:point(1,21.5),controlPoint1:point(3,12.5),controlPoint2:point(4,17.5))
-                bristles.curve(to:point(11.5,15),controlPoint1:point(6.5,22),controlPoint2:point(12,19))
-                bristles.close()
-                outline(bristles,fill:dark,width:0.9)
-            } else {
-                // The highlighter is a diagonal bar with a broad chisel nib.
-                let body = polygon([(4,13),(16,1),(22,7),(10,19)])
-                outline(body,fill:dark,width:0.9)
-                let nib = polygon([(4,13),(10,19),(5.5,22),(1,17.5)])
-                outline(nib,fill:light,width:0.9)
-                let stripe = NSBezierPath()
-                stripe.move(to:point(8.5,10)); stripe.line(to:point(14.5,16))
-                outline(stripe,width:0.75)
-            }
+            // Slanted handle, ferrule, and tapered curved bristles.
+            let handle = polygon([(9,9),(18,0.8),(21,3.8),(12,13)])
+            outline(handle,fill:dark,width:0.9)
+            let ferrule = polygon([(7.2,10.5),(10.2,8),(14.2,12),(11.6,15)])
+            outline(ferrule,fill:light,width:0.9)
+            let bristles = NSBezierPath()
+            bristles.move(to:point(7.5,12))
+            bristles.curve(to:point(1,21.5),controlPoint1:point(3,12.5),controlPoint2:point(4,17.5))
+            bristles.curve(to:point(11.5,15),controlPoint1:point(6.5,22),controlPoint2:point(12,19))
+            bristles.close()
+            outline(bristles,fill:dark,width:0.9)
             return true
         }
         let cursor = NSCursor(image:image,hotSpot:center)
@@ -460,12 +394,10 @@ final class InkView: NSView {
     private func segment(_ stroke: Stroke,_ i: Int, into path: CGMutablePath) {
         let points = stroke.samples
         let a = points[i], b = points[i+1]
-        let chisel = stroke.tool == .marker
-        if !chisel { disk(path,a.point,a.radius) }
+        disk(path,a.point,a.radius)
         let d = distance(a.point,b.point)
         if stroke.smoothing <= 0.001 || d < 0.001 {
-            if chisel { ChiselNib.sweep(path,from:a.point,to:b.point,width:stroke.width) }
-            else { ribbon(path,a.point,b.point,a.radius,b.radius) }
+            ribbon(path,a.point,b.point,a.radius,b.radius)
             return
         }
         let p0 = points[max(0,i-1)].point
@@ -486,8 +418,7 @@ final class InkView: NSView {
                             y:u*u*u*a.point.y+3*u*u*t*c1.y+3*u*t*t*c2.y+t*t*t*b.point.y)
             let eased = t*t*(3-2*t)
             let r = a.radius+(b.radius-a.radius)*eased
-            if chisel { ChiselNib.sweep(path,from:last,to:p,width:stroke.width) }
-            else { ribbon(path,last,p,lastR,r) }
+            ribbon(path,last,p,lastR,r)
             last = p; lastR = r
         }
     }
@@ -513,8 +444,7 @@ final class InkView: NSView {
         }
         let tail = CGMutablePath()
         if count == 1, let first = stroke.samples.first {
-            if stroke.tool == .marker { ChiselNib.sweep(tail,from:first.point,to:first.point,width:stroke.width) }
-            else { disk(tail,first.point,first.radius) }
+            disk(tail,first.point,first.radius)
         } else if stroke.committedCount < count-1 {
             for i in stroke.committedCount..<(count-1) { segment(stroke,i,into:tail) }
         }
@@ -539,8 +469,7 @@ final class InkView: NSView {
         window?.makeFirstResponder(self)
         pointerEvent(event)
         let p = convert(event.locationInWindow,from:nil)
-        let color = tool == .marker ? ink.withAlphaComponent(ink.alphaComponent*0.35) : ink
-        let stroke = Stroke(color:color,width:tool.nominalDiameter(thickness),
+        let stroke = Stroke(color:ink,width:tool.nominalDiameter(thickness),
                             tool:tool,smoothing:max(0,min(1,smoothing)),pressureAllowed:tool == .inkBrush && pressureEnabled)
         if stroke.pressureAllowed, let pressure = tabletPressure(event) {
             stroke.usesPressure = true; stroke.pressure = pressure
