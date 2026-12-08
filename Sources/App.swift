@@ -53,7 +53,6 @@ final class App: NSObject, NSApplicationDelegate, NSWindowDelegate, NSPopoverDel
     private var paletteLabel: NSTextField?
     private var editingPaper = false
     private var sizeMenu: NSPopUpButton?
-    private var boardSizeLabel: NSTextField?
     private var resizeButton: NSButton?
     private var resizeMode = false
     private var brushLabel: NSTextField?
@@ -68,11 +67,26 @@ final class App: NSObject, NSApplicationDelegate, NSWindowDelegate, NSPopoverDel
     private var glowLabel: NSTextField?
     private var glowIntensity: CGFloat = 1
     private var opacityLabel: NSTextField?
-    private var inkHue: CGFloat = 0.6
-    private var paperHue: CGFloat = 0.6
-    private var selectedHue: CGFloat {
-        get { editingPaper ? paperHue : inkHue }
-        set { if editingPaper { paperHue = newValue } else { inkHue = newValue } }
+    // HSV coordinates are the selection, not a reconstruction from RGB.
+    // Black (V=0) cannot encode the user's hue or saturation in RGB.
+    private struct PalettePosition {
+        var hue: CGFloat
+        var saturation: CGFloat
+        var brightness: CGFloat
+    }
+    private var boardPosition = PalettePosition(hue:0.6,saturation:0,brightness:1)
+    private var overlayPosition = PalettePosition(hue:0.6,saturation:1,brightness:1)
+    private var paperPosition = PalettePosition(hue:0.6,saturation:0,brightness:0.11)
+    private var palettePosition: PalettePosition {
+        get {
+            if editingPaper { return paperPosition }
+            return isBoard ? boardPosition : overlayPosition
+        }
+        set {
+            if editingPaper { paperPosition = newValue }
+            else if isBoard { boardPosition = newValue }
+            else { overlayPosition = newValue }
+        }
     }
     private var paletteColor: NSColor { editingPaper ? boardPaper : currentColor }
     private var recordButton: NSButton?
@@ -105,6 +119,14 @@ final class App: NSObject, NSApplicationDelegate, NSWindowDelegate, NSPopoverDel
             boardPaper = NSColor(srgbRed: rgb[0], green: rgb[1], blue: rgb[2], alpha: 1)
         }
         boardInk = contrastingInk(boardPaper)
+        boardPosition = initialPalettePosition(boardInk)
+        overlayPosition = initialPalettePosition(overlayInk)
+        paperPosition = initialPalettePosition(boardPaper)
+        // Retain the exact background picker position, even for saved black.
+        if let saved = defaults.array(forKey:"paperHSV") as? [Double],
+           saved.count == 3,saved.allSatisfy({ $0.isFinite && $0 >= 0 && $0 <= 1 }) {
+            paperPosition = PalettePosition(hue:CGFloat(saved[0]),saturation:CGFloat(saved[1]),brightness:CGFloat(saved[2]))
+        }
         pressureEnabled = defaults.object(forKey: "pressureEnabled") == nil || defaults.bool(forKey: "pressureEnabled")
         defaults.removeObject(forKey:"brushSensitivity")
         defaults.removeObject(forKey:"brushTrail")
@@ -346,7 +368,7 @@ final class App: NSObject, NSApplicationDelegate, NSWindowDelegate, NSPopoverDel
             if isBoard { canvas.makeKeyAndOrderFront(nil) }
             else { canvas.orderFrontRegardless() }
             toolbar?.orderFrontRegardless()
-            updateBoardSizeLabel()
+            syncCanvasControls()
         } else if let screen = selectedScreen {
             if toolbar == nil { createToolbar(screen: screen) }
             toolbar?.makeKeyAndOrderFront(nil)
@@ -357,7 +379,7 @@ final class App: NSObject, NSApplicationDelegate, NSWindowDelegate, NSPopoverDel
               let size = canvas.contentView?.bounds.size else { return }
         defaults.set(Double(size.width), forKey: "boardWidth")
         defaults.set(Double(size.height), forKey: "boardHeight")
-        updateBoardSizeLabel()
+        syncCanvasControls()
     }
     func closeCanvas() {
         finishResize()
@@ -370,7 +392,7 @@ final class App: NSObject, NSApplicationDelegate, NSWindowDelegate, NSPopoverDel
         toolControl = nil; paperButton = nil; paletteLabel = nil; editingPaper = false; sizeMenu = nil; recordButton = nil; pressureToggle = nil; settingsButton = nil; openButton = nil
         clearCanvasButton = nil; closeCanvasButton = nil
         ink = nil; region = nil
-        boardSizeLabel = nil; resizeButton = nil; brushLabel = nil; brushWidthSlider = nil
+        resizeButton = nil; brushLabel = nil; brushWidthSlider = nil
         hueStrip = nil; colorField = nil; colorPreview = nil; opacitySlider = nil; opacityLabel = nil
         glowSlider = nil; glowLabel = nil
     }
@@ -380,7 +402,7 @@ final class App: NSObject, NSApplicationDelegate, NSWindowDelegate, NSPopoverDel
         canvas?.orderOut(nil)
         closeSettings()
         setPaletteTarget(paper:false)
-        updateBoardSizeLabel()
+        syncCanvasControls()
         toolbar?.orderFrontRegardless()
     }
     @objc func closeBoard() {
@@ -407,7 +429,7 @@ final class App: NSObject, NSApplicationDelegate, NSWindowDelegate, NSPopoverDel
     }
     func windowDidResize(_ notification: Notification) {
         guard let window = notification.object as? NSWindow, window === canvas else { return }
-        updateBoardSizeLabel()
+        syncCanvasControls()
     }
     func windowDidEndLiveResize(_ notification: Notification) {
         guard let window = notification.object as? NSWindow, window === canvas else { return }
@@ -427,7 +449,7 @@ final class App: NSObject, NSApplicationDelegate, NSWindowDelegate, NSPopoverDel
             closeSettings()
             canvas.makeKeyAndOrderFront(nil); toolbar?.orderFrontRegardless()
             if let ink = ink { canvas.makeFirstResponder(ink) }
-            updateBoardSizeLabel()
+            syncCanvasControls()
             return
         }
         closeCanvas()
@@ -493,7 +515,7 @@ final class App: NSObject, NSApplicationDelegate, NSWindowDelegate, NSPopoverDel
         view.ink = currentColor; view.thickness = thickness
         view.allowWindowDrag = board
         if board {
-            view.onGeometryChange = { [weak self] in self?.updateBoardSizeLabel() }
+            view.onGeometryChange = { [weak self] in self?.syncCanvasControls() }
             view.onGeometryEnd = { [weak self] in self?.rememberBoardSize() }
         }
         view.pressureEnabled = pressureEnabled
@@ -532,11 +554,13 @@ final class App: NSObject, NSApplicationDelegate, NSWindowDelegate, NSPopoverDel
         let luminance = 0.2126*rgb.redComponent + 0.7152*rgb.greenComponent + 0.0722*rgb.blueComponent
         return luminance > 0.55 ? .black : .white
     }
-    private func colorComponents(_ color: NSColor) -> (h: CGFloat,s: CGFloat,b: CGFloat,a: CGFloat) {
-        guard let rgb = color.usingColorSpace(.deviceRGB) else { return (selectedHue,0,1,1) }
+    private func initialPalettePosition(_ color: NSColor) -> PalettePosition {
+        guard let rgb = color.usingColorSpace(.deviceRGB) else {
+            return PalettePosition(hue:0.6,saturation:0,brightness:1)
+        }
         var h: CGFloat = 0, s: CGFloat = 0, b: CGFloat = 0, a: CGFloat = 1
         rgb.getHue(&h,saturation:&s,brightness:&b,alpha:&a)
-        return (h,s,b,a)
+        return PalettePosition(hue:s > 0.001 && b > 0.001 ? h : 0.6,saturation:s,brightness:b)
     }
     private func setInkColor(_ color: NSColor) {
         if isBoard { boardInk = color } else { overlayInk = color }
@@ -544,12 +568,11 @@ final class App: NSObject, NSApplicationDelegate, NSWindowDelegate, NSPopoverDel
         syncColorControls()
     }
     private func syncColorControls() {
-        let c = colorComponents(paletteColor)
-        if c.s > 0.001 && c.b > 0.001 { selectedHue = c.h }
-        hueStrip?.hue = selectedHue
-        colorField?.hue = selectedHue
-        colorField?.saturation = c.s
-        colorField?.brightness = c.b
+        let position = palettePosition
+        hueStrip?.hue = position.hue
+        colorField?.hue = position.hue
+        colorField?.saturation = position.saturation
+        colorField?.brightness = position.brightness
         colorPreview?.color = paletteColor
         colorPreview?.toolTip = editingPaper ? "Текущий цвет фона" : "Текущий цвет чернил"
         paletteLabel?.stringValue = editingPaper ? "Фон" : "Цвет"
@@ -579,14 +602,24 @@ final class App: NSObject, NSApplicationDelegate, NSWindowDelegate, NSPopoverDel
         if editingPaper { setPaper(color) }
         else { setInkColor(color) }
     }
-    private func selectHue(_ color: NSColor) {
-        let newHue = colorComponents(color).h
-        let c = colorComponents(paletteColor)
-        selectedHue = newHue
-        // A hue click after black/white selects a visible saturated color.
-        let sat = c.s < 0.01 || c.b < 0.01 ? 1 : c.s
-        let bright = c.b < 0.01 ? 1 : c.b
-        setPaletteColor(NSColor(hue:newHue,saturation:sat,brightness:bright,alpha:c.a))
+    private func applyPalettePosition(_ position: PalettePosition) {
+        palettePosition = position
+        setPaletteColor(NSColor(hue:position.hue,saturation:position.saturation,
+                                brightness:position.brightness,alpha:paletteColor.alphaComponent))
+    }
+    private func selectHue(_ hue: CGFloat) {
+        var position = palettePosition
+        position.hue = hue
+        // Preserve the black point and its saturation. For nonblack gray,
+        // selecting a hue retains the previous convenient saturated preview.
+        if position.brightness > 0 && position.saturation < 0.01 { position.saturation = 1 }
+        applyPalettePosition(position)
+    }
+    private func selectIntensity(saturation: CGFloat,brightness: CGFloat) {
+        var position = palettePosition
+        position.saturation = saturation
+        position.brightness = brightness
+        applyPalettePosition(position)
     }
     @objc func opacityChanged(_ sender: NSSlider) {
         guard !editingPaper else { return }
@@ -599,9 +632,10 @@ final class App: NSObject, NSApplicationDelegate, NSWindowDelegate, NSPopoverDel
         boardPaper = opaque; ink?.paper = opaque; ink?.needsDisplay = true
         canvas?.backgroundColor = opaque
         defaults.set([Double(rgb.redComponent), Double(rgb.greenComponent), Double(rgb.blueComponent)], forKey: "boardPaper")
+        defaults.set([Double(paperPosition.hue),Double(paperPosition.saturation),Double(paperPosition.brightness)],forKey:"paperHSV")
         syncColorControls()
     }
-    private func updateBoardSizeLabel() {
+    private func syncCanvasControls() {
         let visible = canvas?.isVisible == true
         clearCanvasButton?.isEnabled = visible && !busy
         closeCanvasButton?.isEnabled = visible && !busy
@@ -615,12 +649,6 @@ final class App: NSObject, NSApplicationDelegate, NSWindowDelegate, NSPopoverDel
             openButton?.toolTip = tip
             prepare.title = visible ? "Закрыть холст" : "Открыть холст"
             prepare.isEnabled = !busy && (!recording || visible)
-            guard let view = ink,visible else {
-                boardSizeLabel?.stringValue = "Закрыт"
-                return
-            }
-            let size = view.bounds.size
-            boardSizeLabel?.stringValue = "\(Int(size.width.rounded())) × \(Int(size.height.rounded()))"
         }
     }
     private func finishResize() {
@@ -642,7 +670,7 @@ final class App: NSObject, NSApplicationDelegate, NSWindowDelegate, NSPopoverDel
         ink.editingGeometry = true
         resizeButton?.title = "✓ Готово"
         resizeButton?.state = .on
-        updateBoardSizeLabel()
+        syncCanvasControls()
     }
     @objc func sizeChanged(_ sender: NSPopUpButton) {
         let selection = sender.indexOfSelectedItem
@@ -739,14 +767,16 @@ final class App: NSObject, NSApplicationDelegate, NSWindowDelegate, NSPopoverDel
         let strip = HueStrip(frame:.zero); hueStrip = strip
         strip.widthAnchor.constraint(equalToConstant:100).isActive = true
         strip.heightAnchor.constraint(equalToConstant:ToolbarStyle.height).isActive = true
-        strip.toolTip = "Оттенок"; strip.onColor = { [weak self] c in self?.selectHue(c) }
+        strip.toolTip = "Оттенок"; strip.onColor = { [weak self,weak strip] _ in
+            if let hue = strip?.hue { self?.selectHue(hue) }
+        }
         let field = InkColorField(frame:.zero); colorField = field
         field.widthAnchor.constraint(equalToConstant:85).isActive = true
         field.heightAnchor.constraint(equalToConstant:ToolbarStyle.height).isActive = true
         field.toolTip = "Насыщенность / яркость"
         field.onChange = { [weak self] sat,val in
             guard let self = self else { return }
-            self.setPaletteColor(NSColor(hue:self.selectedHue,saturation:sat,brightness:val,alpha:self.paletteColor.alphaComponent))
+            self.selectIntensity(saturation:sat,brightness:val)
         }
         let preview = InkColorPreview(frame:.zero); colorPreview = preview
         preview.widthAnchor.constraint(equalToConstant:ToolbarStyle.height).isActive = true; preview.heightAnchor.constraint(equalToConstant:ToolbarStyle.height).isActive = true
@@ -810,11 +840,8 @@ final class App: NSObject, NSApplicationDelegate, NSWindowDelegate, NSPopoverDel
             sizes.target = self; sizes.action = #selector(sizeChanged(_:)); sizeMenu = sizes
             let resize = button("Размер","arrow.up.left.and.arrow.down.right",#selector(toggleBoardResize),"⌥ + край / угол — свободный размер; ⌥⇧ — сохранение пропорций")
             resize.setButtonType(.pushOnPushOff); resizeButton = resize
-            let sizeLabel = label("—")
-            sizeLabel.widthAnchor.constraint(equalToConstant:76).isActive = true
-            boardSizeLabel = sizeLabel
             resize.widthAnchor.constraint(equalToConstant:83).isActive = true
-            boardControls += [sizes,label("Фон"),well,resize,clearButton,sizeLabel]
+            boardControls += [sizes,label("Фон"),well,resize,clearButton]
         } else if isFullScreenMode {
             // The whole monitor needs no region/layer selection. Drawing is
             // activated by its tool; Cursor returns normal mouse interaction.
@@ -865,7 +892,7 @@ final class App: NSObject, NSApplicationDelegate, NSWindowDelegate, NSPopoverDel
         p.setFrameOrigin(CGPoint(x:screen.visibleFrame.midX-p.frame.width/2,y:screen.visibleFrame.maxY-p.frame.height-8))
         p.onKeyboardEvent = { [weak self] event in self?.handleDrawingKeyboard(event) ?? false }
         toolbar = p
-        updateBoardSizeLabel(); syncColorControls()
+        syncCanvasControls(); syncColorControls()
         p.orderFrontRegardless()
     }
     @objc func hideOverlay() {
@@ -881,7 +908,7 @@ final class App: NSObject, NSApplicationDelegate, NSWindowDelegate, NSPopoverDel
         brushLabel?.stringValue = strokeWidthText()
         canvas?.ignoresMouseEvents = !isBoard && tool == .cursor
         if !isBoard && tool != .cursor { canvas?.orderFrontRegardless() }
-        updateBoardSizeLabel()
+        syncCanvasControls()
         ink?.updateCursorUnderPointer()
     }
     @objc func toolChanged(_ sender: NSSegmentedControl) {
@@ -959,7 +986,7 @@ final class App: NSObject, NSApplicationDelegate, NSWindowDelegate, NSPopoverDel
         } else {
             if canvas == nil { openCanvas(on: screen, rect: nil) }
             if isBoard { canvas?.makeKeyAndOrderFront(nil); toolbar?.orderFrontRegardless() }
-            updateBoardSizeLabel()
+            syncCanvasControls()
             chooseFileAndStart()
         }
     }
@@ -1058,7 +1085,7 @@ final class App: NSObject, NSApplicationDelegate, NSWindowDelegate, NSPopoverDel
         resizeButton?.isEnabled = !value && !recording
         ink?.allowWindowDrag = isBoard && !value && !recording
         if value || recording { finishResize() }
-        updateBoardSizeLabel()
+        syncCanvasControls()
     }
     func startRecording(url: URL) async {
         guard !busy, !recording, let screen = selectedScreen, let canvas = canvas else { return }
