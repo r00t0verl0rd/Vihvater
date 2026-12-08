@@ -1,0 +1,204 @@
+import AppKit
+import AVFoundation
+import ScreenCaptureKit
+import CoreMedia
+import CoreVideo
+import VideoToolbox
+import AudioToolbox
+
+enum CaptureFailure: LocalizedError {
+    case message(String)
+    var errorDescription: String? { if case let .message(s) = self { return s }; return nil }
+}
+
+// The stream and microphone callbacks share one serial queue. Only that queue
+// mutates the writer; no polling loop or frame copying in the capture path.
+final class Recorder: NSObject, SCStreamOutput, SCStreamDelegate, AVCaptureAudioDataOutputSampleBufferDelegate {
+    private let queue = DispatchQueue(label: "local.vihvater.media", qos: .userInitiated)
+    private var stream: SCStream?
+    private var mic: AVCaptureSession?
+    private var writer: AVAssetWriter?
+    private var video: AVAssetWriterInput?
+    private var audio: AVAssetWriterInput?
+    private var startPTS: CMTime?
+    private var lastVideoPTS: CMTime?
+    private var lastFrame: CMSampleBuffer?
+    private var stopping = false
+    private var failureSent = false
+    private var failure: Error?
+    var onFailure: ((Error) -> Void)?
+    private var target: URL?
+
+    func start(filter: SCContentFilter, configuration: SCStreamConfiguration,
+               bitrate: Int, fps: Int, microphone: AVCaptureDevice?, url: URL) async throws {
+        let w = try AVAssetWriter(outputURL: url, fileType: .mp4)
+        w.shouldOptimizeForNetworkUse = true
+        let settings: [String: Any] = [
+            AVVideoCodecKey: AVVideoCodecType.hevc,
+            AVVideoWidthKey: configuration.width,
+            AVVideoHeightKey: configuration.height,
+            AVVideoEncoderSpecificationKey: [
+                kVTVideoEncoderSpecification_EnableHardwareAcceleratedVideoEncoder as String: true
+            ],
+            AVVideoCompressionPropertiesKey: [
+                AVVideoAverageBitRateKey: bitrate,
+                AVVideoExpectedSourceFrameRateKey: fps,
+                AVVideoMaxKeyFrameIntervalKey: fps * 2,
+                AVVideoAllowFrameReorderingKey: false
+            ]
+        ]
+        guard w.canApply(outputSettings: settings, forMediaType: .video) else {
+            throw CaptureFailure.message("HEVC недоступен для выбранных параметров.")
+        }
+        let v = AVAssetWriterInput(mediaType: .video, outputSettings: settings)
+        v.expectsMediaDataInRealTime = true
+        guard w.canAdd(v) else { throw CaptureFailure.message("Не удалось создать видеодорожку.") }
+        w.add(v)
+        var a: AVAssetWriterInput?
+        var session: AVCaptureSession?
+        if let device = microphone {
+            guard await AVCaptureDevice.requestAccess(for: .audio) else {
+                throw CaptureFailure.message("Разрешите доступ к микрофону в настройках macOS.")
+            }
+            let s = AVCaptureSession()
+            let input = try AVCaptureDeviceInput(device: device)
+            let output = AVCaptureAudioDataOutput()
+            guard s.canAddInput(input), s.canAddOutput(output) else {
+                throw CaptureFailure.message("Микрофон недоступен.")
+            }
+            s.addInput(input)
+            s.addOutput(output)
+            output.setSampleBufferDelegate(self, queue: queue)
+            let ai = AVAssetWriterInput(mediaType: .audio, outputSettings: [
+                AVFormatIDKey: kAudioFormatMPEG4AAC,
+                AVSampleRateKey: 48000, AVNumberOfChannelsKey: 1,
+                AVEncoderBitRateKey: 96000
+            ])
+            ai.expectsMediaDataInRealTime = true
+            guard w.canAdd(ai) else { throw CaptureFailure.message("Не удалось создать аудиодорожку.") }
+            w.add(ai)
+            a = ai
+            session = s
+        }
+        let sc = SCStream(filter: filter, configuration: configuration, delegate: self)
+        try sc.addStreamOutput(self, type: .screen, sampleHandlerQueue: queue)
+        guard w.startWriting() else { throw w.error ?? CaptureFailure.message("Ошибка создания MP4.") }
+        queue.sync {
+            writer = w; video = v; audio = a; stream = sc; mic = session; target = url
+        }
+        do {
+            try await sc.startCapture()
+            if let session = session {
+                await withCheckedContinuation { (c: CheckedContinuation<Void, Never>) in
+                    queue.async { session.startRunning(); c.resume() }
+                }
+            }
+        } catch {
+            queue.sync { stopping = true; w.cancelWriting() }
+            try? FileManager.default.removeItem(at: url)
+            throw error
+        }
+    }
+
+    private func report(_ error: Error) {
+        guard !failureSent else { return }
+        failureSent = true
+        failure = error
+        DispatchQueue.main.async { [weak self] in self?.onFailure?(error) }
+    }
+
+    func stream(_ stream: SCStream, didStopWithError error: Error) {
+        queue.async { [weak self] in
+            guard let self = self, !self.stopping else { return }
+            self.report(error)
+        }
+    }
+
+    func stream(_ stream: SCStream, didOutputSampleBuffer sampleBuffer: CMSampleBuffer,
+                of outputType: SCStreamOutputType) {
+        guard outputType == .screen, !stopping, let w = writer, let v = video,
+              CMSampleBufferIsValid(sampleBuffer), CMSampleBufferGetImageBuffer(sampleBuffer) != nil else { return }
+        if let attachments = CMSampleBufferGetSampleAttachmentsArray(sampleBuffer, createIfNecessary: false)
+                as? [[SCStreamFrameInfo: Any]],
+           let raw = attachments.first?[.status] as? Int,
+           raw != SCFrameStatus.complete.rawValue { return }
+        let pts = CMSampleBufferGetPresentationTimeStamp(sampleBuffer)
+        guard pts.isNumeric else { return }
+        if startPTS == nil {
+            w.startSession(atSourceTime: pts)
+            startPTS = pts
+        }
+        if let last = lastVideoPTS, CMTimeCompare(pts, last) <= 0 { return }
+        guard v.isReadyForMoreMediaData else {
+            if w.status == .failed { report(w.error ?? CaptureFailure.message("Ошибка кодирования.")) }
+            return
+        }
+        if v.append(sampleBuffer) {
+            lastVideoPTS = pts
+            lastFrame = sampleBuffer
+        } else if w.status == .failed {
+            report(w.error ?? CaptureFailure.message("Ошибка записи кадра."))
+        }
+    }
+
+    func captureOutput(_ output: AVCaptureOutput, didOutput sampleBuffer: CMSampleBuffer,
+                       from connection: AVCaptureConnection) {
+        guard !stopping, let start = startPTS, let a = audio, let w = writer,
+              a.isReadyForMoreMediaData else { return }
+        let pts = CMSampleBufferGetPresentationTimeStamp(sampleBuffer)
+        guard pts.isNumeric, CMTimeCompare(pts, start) >= 0 else { return }
+        if !a.append(sampleBuffer), w.status == .failed {
+            report(w.error ?? CaptureFailure.message("Ошибка записи аудио."))
+        }
+    }
+
+    func stop() async throws {
+        let sc = queue.sync { () -> SCStream? in
+            stopping = true
+            return stream
+        }
+        let stopTime = CMClockGetTime(CMClockGetHostTimeClock())
+        try? await sc?.stopCapture()
+        try await withCheckedThrowingContinuation { (c: CheckedContinuation<Void, Error>) in
+            queue.async {
+                self.mic?.stopRunning()
+                guard let w = self.writer, self.lastVideoPTS != nil else {
+                    self.writer?.cancelWriting()
+                    if let url = self.target { try? FileManager.default.removeItem(at: url) }
+                    c.resume(throwing: CaptureFailure.message("Не получено ни одного кадра."))
+                    return
+                }
+                // A static screen may not produce frames continuously. Extend the
+                // final image to the stop timestamp using the same IOSurface.
+                if let frame = self.lastFrame, let last = self.lastVideoPTS,
+                   let v = self.video, v.isReadyForMoreMediaData,
+                   CMTimeCompare(stopTime, last) > 0 {
+                    var timing = CMSampleTimingInfo(duration: CMTime(value: 1, timescale: 30),
+                                                    presentationTimeStamp: stopTime,
+                                                    decodeTimeStamp: .invalid)
+                    var copy: CMSampleBuffer?
+                    if CMSampleBufferCreateCopyWithNewTiming(allocator: kCFAllocatorDefault,
+                         sampleBuffer: frame, sampleTimingEntryCount: 1,
+                         sampleTimingArray: &timing, sampleBufferOut: &copy) == noErr,
+                       let copy = copy { _ = v.append(copy) }
+                }
+                self.lastFrame = nil
+                self.video?.markAsFinished()
+                self.audio?.markAsFinished()
+                w.finishWriting {
+                    if w.status == .completed {
+                        if let failure = self.failure { c.resume(throwing: failure) }
+                        else { c.resume() }
+                    } else { c.resume(throwing: w.error ?? CaptureFailure.message("Не удалось завершить MP4.")) }
+                }
+            }
+        }
+    }
+}
+
+func outputSize(_ source: CGSize, maxHeight: Int) -> (Int, Int) {
+    let factor = maxHeight == 0 ? 1 : min(1, CGFloat(maxHeight) / max(1, source.height))
+    // HEVC 4:2:0 requires even dimensions.
+    return (max(2, Int(source.width * factor) / 2 * 2),
+            max(2, Int(source.height * factor) / 2 * 2))
+}
