@@ -300,7 +300,8 @@ final class MetalInkRenderer {
               hiddenHistory:Bool,paper:NSColor?,geometry:Bool,
               completed:@escaping @Sendable ()->Void) -> Bool {
         let width=Int(layer.drawableSize.width),height=Int(layer.drawableSize.height)
-        guard width>0,height>0,let drawable=layer.nextDrawable(),let command=gpu.queue.makeCommandBuffer() else { return false }
+        guard width>0,height>0,width<=16384,height<=16384,
+              let drawable=layer.nextDrawable(),let command=gpu.queue.makeCommandBuffer() else { return false }
         let roundedWidth=min(16384,((width+255)/256)*256)
         let roundedHeight=min(16384,((height+255)/256)*256)
         guard ensureTextures(width:roundedWidth,height:roundedHeight,backing:backing,command:command),

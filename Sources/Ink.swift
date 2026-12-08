@@ -25,6 +25,7 @@ final class InkView: NSView {
     private var renderScheduled=false
     private var renderPending=true
     private var inFlight=0
+    private var drawableRetries=0
     private var strokes:[MetalInkStroke]=[]
     private var undone:[MetalInkStroke]=[]
     private var active:MetalInkStroke?
@@ -48,6 +49,7 @@ final class InkView: NSView {
         metalLayer.colorspace=CGColorSpace(name:CGColorSpace.sRGB)
         metalLayer.maximumDrawableCount=3
         metalLayer.allowsNextDrawableTimeout=true
+        metalLayer.presentsWithTransaction=false
         layer=metalLayer
         wantsLayer=true
     }
@@ -75,8 +77,16 @@ final class InkView: NSView {
               bounds.width>0,bounds.height>0 else { return }
         let backing=window.backingScaleFactor
         let size=CGSize(width:ceil(bounds.width*backing),height:ceil(bounds.height*backing))
-        if metalLayer.drawableSize != size { metalLayer.drawableSize=size }
-        if metalLayer.contentsScale != backing { metalLayer.contentsScale=backing }
+        // A hosted layer owns its geometry. Match the view without implicit
+        // Core Animation transitions when the board is resized.
+        if metalLayer.frame != bounds || metalLayer.drawableSize != size || metalLayer.contentsScale != backing {
+            CATransaction.begin()
+            CATransaction.setDisableActions(true)
+            metalLayer.frame=bounds
+            metalLayer.contentsScale=backing
+            metalLayer.drawableSize=size
+            CATransaction.commit()
+        }
         renderPending=false
         let submitted=renderer.draw(layer:metalLayer,backing:backing,
             strokes:cleared?.strokes ?? strokes,active:active,hiddenHistory:cleared != nil,
@@ -87,14 +97,19 @@ final class InkView: NSView {
                     if self.renderPending { self.requestRender() }
                 }
             }
-        if submitted { inFlight+=1 }
+        if submitted { inFlight+=1; drawableRetries=0 }
         else {
             // A drawable can be temporarily unavailable while the window
             // changes spaces or size. Retry without dropping the last input.
             renderPending=true
-            if !renderScheduled {
+            drawableRetries+=1
+            if !renderScheduled && drawableRetries<=3 {
                 renderScheduled=true
                 DispatchQueue.main.asyncAfter(deadline:.now()+0.03) { [weak self] in self?.renderIfNeeded() }
+            } else {
+                // Do not spin indefinitely after GPU allocation failure.
+                // The next user event or window update can try again.
+                drawableRetries=0
             }
         }
     }
