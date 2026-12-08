@@ -30,7 +30,7 @@ final class InkView: NSView {
         guard let ctx = NSGraphicsContext.current?.cgContext else { return }
         ctx.saveGState()
         ctx.clear(dirtyRect)
-        if let paper = paper { paper.setFill(); dirtyRect.fill() }
+        (paper ?? NSColor.black.withAlphaComponent(0.01)).setFill(); dirtyRect.fill()
         // A temporary transparency layer makes eraser strokes remove ink,
         // never the background or the screen underneath the overlay.
         ctx.beginTransparencyLayer(auxiliaryInfo: nil)
@@ -83,9 +83,9 @@ final class InkView: NSView {
             stroke.path.curve(to: mid, controlPoint1: c1, controlPoint2: c2)
             lastMid = mid
         }
-        let pad = stroke.width + 3
-        let area = CGRect(x: min(previous.x, filtered.x) - pad,
-                          y: min(previous.y, filtered.y) - pad,
+        let pad = stroke.width + 6
+        let area = CGRect(x: min(previous.x, filtered.x, lastMid.x) - pad,
+                          y: min(previous.y, filtered.y, lastMid.y) - pad,
                           width: abs(previous.x - filtered.x) + 2 * pad,
                           height: abs(previous.y - filtered.y) + 2 * pad)
         previous = filtered
