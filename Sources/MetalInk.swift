@@ -12,6 +12,10 @@ struct MetalInkSegment {
         b = SIMD4(Float(q.x),Float(q.y),Float(s),0)
     }
 }
+struct MetalInkSample {
+    var point:CGPoint
+    var radius:CGFloat
+}
 final class MetalInkStroke {
     let color: SIMD4<Float>
     let tool: DrawingTool
@@ -19,66 +23,182 @@ final class MetalInkStroke {
     let ratio: CGFloat
     let effect: CGFloat
     let pressureAllowed: Bool
-    var segments:[MetalInkSegment] = []
-    var raw = CGPoint.zero
-    var point = CGPoint.zero
-    var lastRadius: CGFloat = 0
-    var pressure: CGFloat = 0.5
-    var usesPressure = false
-    var timestamp: TimeInterval = 0
-    var speed: CGFloat = 0
-    let power: CGFloat
-    let nearSigma: CGFloat
-    let farSigma: CGFloat
-    var padding: CGFloat { max(nearSigma,farSigma)*(tool == .eraser ? 4 : 3.5) }
-    private(set) var affectedBounds=CGRect.null
-    private func localPadding(radius:CGFloat) -> CGFloat {
-        guard effect>0 else { return 0 }
-        if tool == .eraser { return padding }
-        let fraction=max(0,min(1,2*radius/width))
-        let near=max(min(nearSigma,0.8),nearSigma*fraction)
-        let far=max(min(farSigma,1.4),farSigma*fraction)
-        return 3.5*max(near,far)
+    private(set) var stable:[MetalInkSegment]=[]
+    private(set) var tail:[MetalInkSegment]=[]
+    var samples:[MetalInkSample]=[]
+    private(set) var committedCount=0
+    private(set) var stableBounds=CGRect.null
+    private(set) var tailBounds=CGRect.null
+    private(set) var revision=0
+    var raw=CGPoint.zero
+    var point=CGPoint.zero
+    var lastRadius:CGFloat=0
+    var pressure:CGFloat=0.5
+    var usesPressure=false
+    var timestamp:TimeInterval=0
+    var speed:CGFloat=0
+    let power:CGFloat
+    let nearSigma:CGFloat
+    let farSigma:CGFloat
+    // Restore the pre-Metal shadow scales. CGContext's blur-radius
+    // convention is not identical to Gaussian sigma; use half the old
+    // radius as the initial Gaussian calibration.
+    var padding:CGFloat { effect>0 ? max(nearSigma,farSigma)*3.5+8 : 3 }
+    var coreBounds:CGRect { stableBounds.union(tailBounds) }
+    var affectedBounds:CGRect {
+        coreBounds.isNull ? .null : coreBounds.insetBy(dx:-padding,dy:-padding)
+    }
+    var glowWeights:SIMD4<Float> {
+        SIMD4(Float(min(1,power*(tool == .eraser ? 1 : 1.1))),
+              tool == .eraser ? 0 : Float(min(1,power*1.25)),0,0)
     }
     init(color:NSColor,tool:DrawingTool,width:CGFloat,bend:CGFloat,effect:CGFloat,pressureAllowed:Bool) {
-        self.color = MetalInkRenderer.rgba(color)
-        self.tool = tool; self.width = width
-        self.ratio = tool == .eraser ? 1 : 1-0.78*max(0,min(1,bend))
+        self.color=MetalInkRenderer.rgba(color)
+        self.tool=tool; self.width=width
+        self.ratio=tool == .eraser ? 1 : 1-0.78*max(0,min(1,bend))
         let amount=max(0,min(1,effect))
         self.effect=amount
         let strength=pow(amount,0.9)
         self.power=strength
-        // Compact bright rim, restrained outer halo. These are maximum
-        // sigmas; the shader further scales them by the local nib width.
-        self.nearSigma=amount==0 ? 0 : (tool == .eraser ? min(48,width*0.5*strength) : min(12,width*(0.12+0.14*strength)))
-        self.farSigma=tool == .inkBrush && amount>0 ? min(28,width*(0.25+0.38*strength)) : 0
-        self.pressureAllowed = pressureAllowed
+        self.nearSigma=amount==0 ? 0 : 0.5*(tool == .eraser
+            ? max(0.5,min(48,width*0.5*strength))
+            : max(0.5,min(32,width*(0.35+0.55*strength))))
+        self.farSigma=tool == .inkBrush && amount>0
+            ? 0.5*max(0.5,min(72,width*(0.45+2.1*strength))) : 0
+        self.pressureAllowed=pressureAllowed
     }
+    static func bounds(of segment:MetalInkSegment)->CGRect {
+        let a=segment.a,b=segment.b
+        let r=CGFloat(max(a.z,b.z))
+        return CGRect(x:CGFloat(min(a.x,b.x))-r,y:CGFloat(min(a.y,b.y))-r,
+            width:CGFloat(abs(a.x-b.x))+2*r,height:CGFloat(abs(a.y-b.y))+2*r)
+    }
+    // Eraser remains an immediate, unsmoothed swept circle.
     func add(from p:CGPoint,radius r:CGFloat,to q:CGPoint,radius s:CGFloat) {
-        segments.append(MetalInkSegment(p,r,q,s))
-        let margin=max(r,s)
-        let rect=CGRect(x:min(p.x,q.x)-margin,y:min(p.y,q.y)-margin,
-                        width:abs(p.x-q.x)+2*margin,height:abs(p.y-q.y)+2*margin)
-        // Keep undo copies and commit scissor as small as the actual stroke.
-        // Include the bilinear footprint of the half-resolution halo,
-        // even on a non-Retina screen.
-        let pad=localPadding(radius:margin)+4
-        affectedBounds=affectedBounds.union(rect.insetBy(dx:-pad,dy:-pad))
+        let segment=MetalInkSegment(p,r,q,s)
+        stable.append(segment)
+        stableBounds=stableBounds.union(Self.bounds(of:segment))
+        revision+=1
+    }
+    private func distance(_ a:CGPoint,_ b:CGPoint)->CGFloat { hypot(b.x-a.x,b.y-a.y) }
+    private func unit(_ a: CGPoint,_ b: CGPoint) -> CGPoint {
+        let d = distance(a,b)
+        return d > 0.001 ? CGPoint(x:(b.x-a.x)/d,y:(b.y-a.y)/d) : .zero
+    }
+    private func tangent(_ a: CGPoint,_ b: CGPoint,_ c: CGPoint) -> CGPoint {
+        let u = unit(a,b), v = unit(b,c)
+        if distance(a,b) < 0.001 { return v }
+        if distance(b,c) < 0.001 { return u }
+        return CGPoint(x:(u.x+v.x)/2,y:(u.y+v.y)/2)
+    }
+    // Distance-weighted Catmull–Rom-style cubic Hermite interpolation:
+    // neighbouring segments share tangent directions, even at irregular
+    // input intervals. Chord-sized handles avoid overshooting sharp turns.
+    private func segment(_ i: Int, into output: inout [MetalInkSegment]) {
+        let points = samples
+        let a = points[i], b = points[i+1]
+        let d = distance(a.point,b.point)
+        if d < 0.001 {
+            output.append(MetalInkSegment(a.point,a.radius,b.point,b.radius))
+            return
+        }
+        let p0 = points[max(0,i-1)].point
+        let p3 = points[min(points.count-1,i+2)].point
+        let t0 = tangent(p0,a.point,b.point), t1 = tangent(a.point,b.point,p3)
+        let k = d/3
+        let c1 = CGPoint(x:a.point.x+t0.x*k,y:a.point.y+t0.y*k)
+        let c2 = CGPoint(x:b.point.x-t1.x*k,y:b.point.y-t1.y*k)
+        let length = distance(a.point,c1)+distance(c1,c2)+distance(c2,b.point)
+        // The old engine used samples up to 18 points apart, causing visible
+        // facets. Use fine spatial tessellation, finer still as curvature grows.
+        let curve = max(0,length-d)
+        // Thin, tilted nibs need finer sampling in bends. Straight
+        // segments keep the existing inexpensive tangent ribbon.
+        let nibWidth = min(a.radius,b.radius)*ratio*2
+        let spacing = curve > 0.01 ? max(0.65,min(2.5,nibWidth*0.65)) : 2.5
+        let steps = max(1,min(512,Int(ceil(max(length/spacing,sqrt(curve)*8,abs(b.radius-a.radius)/0.2)))))
+        var last = a.point, lastR = a.radius
+        for j in 1...steps {
+            let t = CGFloat(j)/CGFloat(steps), u = 1-t
+            let p = CGPoint(x:u*u*u*a.point.x+3*u*u*t*c1.x+3*u*t*t*c2.x+t*t*t*b.point.x,
+                            y:u*u*u*a.point.y+3*u*u*t*c1.y+3*u*t*t*c2.y+t*t*t*b.point.y)
+            let eased = t*t*(3-2*t)
+            let r = a.radius+(b.radius-a.radius)*eased
+            ribbon(path,last,p,lastR,r,ratio:stroke.nibRatio)
+            last = p; lastR = r
+        }
+    }
+
+    // Original two-segment provisional tail. The stable prefix is never
+    // modified, so the GPU can upload it incrementally. The provisional
+    // tail can be erased/replaced without leaving a ghost at its old position.
+    func rebuildTail(finished:Bool=false) {
+        let count=samples.count
+        let limit=finished ? max(0,count-1) : max(0,count-3)
+        if committedCount<limit {
+            var added:[MetalInkSegment]=[]
+            for index in committedCount..<limit { segment(index,into:&added) }
+            for item in added { stableBounds=stableBounds.union(Self.bounds(of:item)) }
+            stable.append(contentsOf:added)
+            committedCount=limit
+        }
+        var next:[MetalInkSegment]=[]
+        if count==1,let first=samples.first {
+            next.append(MetalInkSegment(first.point,first.radius,first.point,first.radius))
+        } else if committedCount<count-1 {
+            for index in committedCount..<(count-1) { segment(index,into:&next) }
+        }
+        tail=next
+        tailBounds=next.reduce(CGRect.null) { $0.union(Self.bounds(of:$1)) }
+        revision+=1
     }
 }
 
 @MainActor
 final class MetalInkRenderer {
-    private struct StampUniforms {
-        var surface: SIMD4<Float>
-        var effect: SIMD4<Float>
-        var strength: SIMD4<Float>
+    private struct StampUniforms { var surface:SIMD4<Float> }
+    private struct BlurUniforms {
+        var rect:SIMD4<UInt32>
+        var weights:SIMD4<Float>
+    }
+    private struct Gaussian {
+        let taps:[SIMD4<Float>]
+        let weights:SIMD4<Float>
+        let radius:Int
+        init(near:CGFloat,far:CGFloat,scale:CGFloat) {
+            func kernel(_ sigma:CGFloat)->(Float,[(Float,Float)],Int) {
+                guard sigma>0 else { return (0,[],0) }
+                let s=max(0.15,Double(sigma*scale))
+                let radius=max(1,Int(ceil(3.5*s)))
+                let raw=(0...radius).map { exp(-0.5*pow(Double($0)/s,2)) }
+                let norm=raw[0]+2*raw.dropFirst().reduce(0,+)
+                var pairs:[(Float,Float)]=[]
+                for j in stride(from:1,through:radius,by:2) {
+                    let a=raw[j]/norm,b=j<radius ? raw[j+1]/norm : 0
+                    let weight=a+b
+                    if weight>0 { pairs.append((Float(Double(j)+b/weight),Float(weight))) }
+                }
+                return (Float(raw[0]/norm),pairs,radius)
+            }
+            let a=kernel(near),b=kernel(far)
+            let count=max(a.1.count,b.1.count)
+            var values:[SIMD4<Float>]=[]
+            for k in 0..<count {
+                let x=k<a.1.count ? a.1[k] : (Float(0),Float(0))
+                let y=k<b.1.count ? b.1[k] : (Float(0),Float(0))
+                values.append(SIMD4(x.0,x.1,y.0,y.1))
+            }
+            taps=values
+            weights=SIMD4(a.0,b.0,Float(count),0)
+            radius=max(a.2,b.2)
+        }
     }
     private struct CompositeUniforms {
         var color: SIMD4<Float>
         var paper: SIMD4<Float>
         var flags: SIMD4<Float>
         var activeRect: SIMD4<Float> = .zero
+        var glow:SIMD4<Float> = .zero
     }
     private struct Patch {
         let stroke: MetalInkStroke
@@ -90,9 +210,8 @@ final class MetalInkRenderer {
         let device: MTLDevice
         let queue: MTLCommandQueue
         let coreStamp: MTLRenderPipelineState
-        let haloStamp: MTLRenderPipelineState
-        let clearCore: MTLRenderPipelineState
-        let clearHalo: MTLRenderPipelineState
+        let blurHorizontal:MTLComputePipelineState
+        let blurVertical:MTLComputePipelineState
         let commit: MTLRenderPipelineState
         let erase: MTLRenderPipelineState
         let present: MTLRenderPipelineState
@@ -134,9 +253,12 @@ final class MetalInkRenderer {
                 return try device.makeRenderPipelineState(descriptor:d)
             }
             coreStamp=try pipeline("ink_stamp_vertex","ink_core_fragment",.r8Unorm,blend:"max")
-            haloStamp=try pipeline("ink_stamp_vertex","ink_halo_fragment",.rg8Unorm,blend:"max")
-            clearCore=try pipeline("ink_full_vertex","ink_clear_fragment",.r8Unorm)
-            clearHalo=try pipeline("ink_full_vertex","ink_clear_fragment",.rg8Unorm)
+            guard let horizontal=library.makeFunction(name:"ink_blur_horizontal"),
+                  let vertical=library.makeFunction(name:"ink_blur_vertical") else {
+                throw CaptureFailure.message("Шейдеры размытия Metal недоступны.")
+            }
+            blurHorizontal=try device.makeComputePipelineState(function:horizontal)
+            blurVertical=try device.makeComputePipelineState(function:vertical)
             commit=try pipeline("ink_full_vertex","ink_commit_fragment",.rgba8Unorm,blend:"over")
             erase=try pipeline("ink_full_vertex","ink_commit_fragment",.rgba8Unorm,blend:"erase")
             present=try pipeline("ink_full_vertex","ink_present_fragment",.bgra8Unorm)
@@ -147,12 +269,17 @@ final class MetalInkRenderer {
     private let gpu:Pipelines
     var device:MTLDevice { gpu.device }
     private var ink:MTLTexture?
+    private var stableMask:MTLTexture?
     private var mask:MTLTexture?
     private var halo:MTLTexture?
+    private var scratch:MTLTexture?
     private var scale:CGFloat=0
     private var rendered:[MetalInkStroke]=[]
     private var maskStroke:MetalInkStroke?
     private var maskCount=0
+    private var maskRevision = -1
+    private var previousTail=CGRect.null
+    private var gaussian:Gaussian?
     private var patches:[Patch]=[]
     private var patchBytes=0
     private let patchBudget=64*1024*1024
@@ -164,10 +291,11 @@ final class MetalInkRenderer {
         let c=color.usingColorSpace(.sRGB) ?? NSColor.white
         return SIMD4(Float(c.redComponent),Float(c.greenComponent),Float(c.blueComponent),Float(c.alphaComponent))
     }
-    private func texture(_ w:Int,_ h:Int,format:MTLPixelFormat = .rgba8Unorm,render:Bool=true) -> MTLTexture? {
+    private func texture(_ w:Int,_ h:Int,format:MTLPixelFormat = .rgba8Unorm,render:Bool=true,compute:Bool=false) -> MTLTexture? {
         let d=MTLTextureDescriptor.texture2DDescriptor(pixelFormat:format,width:w,height:h,mipmapped:false)
         d.storageMode = .private
         d.usage=render ? [.renderTarget,.shaderRead] : [.shaderRead]
+        if compute { d.usage.insert(.shaderWrite) }
         return device.makeTexture(descriptor:d)
     }
     private func pass(_ target:MTLTexture,clear:Bool) -> MTLRenderPassDescriptor {
@@ -181,27 +309,29 @@ final class MetalInkRenderer {
         command.makeRenderCommandEncoder(descriptor:pass(target,clear:true))?.endEncoding()
     }
     private func ensureTextures(width:Int,height:Int,backing:CGFloat,command:MTLCommandBuffer) -> Bool {
-        if let ink=ink,mask != nil,halo != nil,scale == backing,ink.width>=width,ink.height>=height { return true }
+        if let ink=ink,stableMask != nil,mask != nil,halo != nil,scratch != nil,scale == backing,ink.width>=width,ink.height>=height { return true }
         // Block growth avoids churn during board resize. Never downsample
         // the drawable: preserve native Retina coverage.
         let sameScale=scale==backing
         let w=min(16384,max(width,sameScale ? ink?.width ?? 0 : 0))
         let h=min(16384,max(height,sameScale ? ink?.height ?? 0 : 0))
         guard w>=width,h>=height,
-              let next=texture(w,h),let nextMask=texture(w,h,format:.r8Unorm),
-              let nextHalo=texture(w/2,h/2,format:.rg8Unorm) else { return false }
-        ink=next; mask=nextMask; halo=nextHalo; scale=backing
+              let next=texture(w,h),let nextStable=texture(w,h,format:.r8Unorm),
+              let nextMask=texture(w,h,format:.r8Unorm),
+              let nextHalo=texture(w/2,h/2,format:.rg16Float,compute:true),
+              let nextScratch=texture(w/2,h/2,format:.rg16Float,render:false,compute:true) else { return false }
+        ink=next; stableMask=nextStable; mask=nextMask; halo=nextHalo; scratch=nextScratch; scale=backing
         rendered.removeAll(keepingCapacity:true)
         patches.removeAll(); patchBytes=0
-        maskStroke=nil; maskCount=0
+        maskStroke=nil; maskCount=0; maskRevision = -1
+        previousTail = .null; gaussian=nil
         clearTexture(next,command)
-        clearTexture(nextMask,command)
-        clearTexture(nextHalo,command)
         return true
     }
     private func region(for stroke:MetalInkStroke,in target:MTLTexture,factor:CGFloat? = nil) -> MTLRegion? {
-        let rect=stroke.affectedBounds
-        let pixelsPerPoint=factor ?? scale
+        return pixelRegion(stroke.affectedBounds,in:target,factor:factor ?? scale)
+    }
+    private func pixelRegion(_ rect:CGRect,in target:MTLTexture,factor pixelsPerPoint:CGFloat)->MTLRegion? {
         guard !rect.isNull,!rect.isEmpty else { return nil }
         let x=max(0,Int(floor(rect.minX*pixelsPerPoint)))
         let y=max(0,Int(floor(rect.minY*pixelsPerPoint)))
@@ -210,64 +340,93 @@ final class MetalInkRenderer {
         guard right>x,bottom>y else { return nil }
         return MTLRegionMake2D(x,y,right-x,bottom-y)
     }
-    private func clearMaskRegion(_ stroke:MetalInkStroke,target:MTLTexture,factor:CGFloat,
-                                 pipeline:MTLRenderPipelineState,command:MTLCommandBuffer) {
-        guard let rect=region(for:stroke,in:target,factor:factor) else { return }
-        // Large gestures can be cleared more efficiently using a load
-        // action instead of reading and overwriting almost every pixel.
-        if rect.size.width*rect.size.height>=target.width*target.height/2 {
-            clearTexture(target,command)
-            return
+    private func stamp(_ segments:[MetalInkSegment],start:Int,target:MTLTexture,
+                       stroke:MetalInkStroke,command:MTLCommandBuffer) {
+        guard start<segments.count,
+              let encoder=command.makeRenderCommandEncoder(descriptor:pass(target,clear:false)) else { return }
+        encoder.setRenderPipelineState(gpu.coreStamp)
+        var u=StampUniforms(surface:SIMD4(Float(target.width),Float(target.height),Float(scale),Float(stroke.ratio)))
+        encoder.setVertexBytes(&u,length:MemoryLayout<StampUniforms>.stride,index:1)
+        encoder.setFragmentBytes(&u,length:MemoryLayout<StampUniforms>.stride,index:1)
+        let stride=MemoryLayout<MetalInkSegment>.stride
+        segments.withUnsafeBufferPointer { buffer in
+            guard let base=buffer.baseAddress else { return }
+            var offset=start
+            while offset<buffer.count {
+                let count=min(128,buffer.count-offset)
+                encoder.setVertexBytes(base.advanced(by:offset),length:count*stride,index:0)
+                encoder.drawPrimitives(type:.triangle,vertexStart:0,vertexCount:6,instanceCount:count)
+                offset+=count
+            }
         }
-        guard let encoder=command.makeRenderCommandEncoder(descriptor:pass(target,clear:false)) else { return }
-        encoder.setRenderPipelineState(pipeline)
-        encoder.setScissorRect(MTLScissorRect(x:rect.origin.x,y:rect.origin.y,
-            width:rect.size.width,height:rect.size.height))
-        encoder.drawPrimitives(type:.triangle,vertexStart:0,vertexCount:3)
         encoder.endEncoding()
     }
-    private func updateMask(_ stroke:MetalInkStroke,command:MTLCommandBuffer) {
-        guard let mask=mask,let halo=halo else { return }
-        let fresh=maskStroke !== stroke
-        if fresh {
-            if let previous=maskStroke {
-                clearMaskRegion(previous,target:mask,factor:scale,pipeline:gpu.clearCore,command:command)
-                if previous.effect>0 {
-                    clearMaskRegion(previous,target:halo,factor:scale/2,pipeline:gpu.clearHalo,command:command)
+    private func blur(_ dirty:CGRect,stroke:MetalInkStroke,command:MTLCommandBuffer) {
+        guard stroke.effect>0,let core=mask,let halo=halo,let scratch=scratch,
+              let kernel=gaussian,!kernel.taps.isEmpty,
+              let output=pixelRegion(dirty.insetBy(dx:-stroke.padding,dy:-stroke.padding),in:halo,factor:scale/2) else { return }
+        // The intermediate horizontal pass needs the full vertical
+        // convolution support around the output rectangle, not the
+        // entire canvas. Clamp to the texture; the sampler treats
+        // pixels beyond its boundary as transparent.
+        let margin=kernel.radius+2
+        let top=max(0,output.origin.y-margin)
+        let bottom=min(halo.height,output.origin.y+output.size.height+margin)
+        let horizontal=MTLRegionMake2D(output.origin.x,top,output.size.width,bottom-top)
+        func run(_ pipeline:MTLComputePipelineState,_ source:MTLTexture,_ destination:MTLTexture,_ rect:MTLRegion) {
+            guard let encoder=command.makeComputeCommandEncoder() else { return }
+            encoder.setComputePipelineState(pipeline)
+            encoder.setTexture(source,index:0); encoder.setTexture(destination,index:1)
+            var u=BlurUniforms(rect:SIMD4(UInt32(rect.origin.x),UInt32(rect.origin.y),
+                UInt32(rect.size.width),UInt32(rect.size.height)),weights:kernel.weights)
+            encoder.setBytes(&u,length:MemoryLayout<BlurUniforms>.stride,index:0)
+            kernel.taps.withUnsafeBufferPointer { buffer in
+                if let base=buffer.baseAddress {
+                    encoder.setBytes(base,length:buffer.count*MemoryLayout<SIMD4<Float>>.stride,index:1)
                 }
             }
-            maskStroke=stroke; maskCount=0
-        }
-        guard fresh || maskCount<stroke.segments.count else { return }
-        let power=Float(stroke.power)
-        let erase=stroke.tool == .eraser
-        let stride=MemoryLayout<MetalInkSegment>.stride
-        func stamp(_ target:MTLTexture,scale factor:CGFloat,isHalo:Bool) {
-            guard let encoder=command.makeRenderCommandEncoder(descriptor:pass(target,clear:false)) else { return }
-            encoder.setRenderPipelineState(isHalo ? gpu.haloStamp : gpu.coreStamp)
-            var u=StampUniforms(surface:SIMD4(Float(target.width),Float(target.height),Float(factor),0),
-                effect:SIMD4(Float(stroke.ratio),Float(stroke.nearSigma),Float(stroke.farSigma),isHalo ? Float(stroke.padding) : 0),
-                strength:SIMD4(erase ? power : power*0.54,erase ? 0 : power*0.28,
-                               Float(stroke.width),erase ? 1:0))
-            encoder.setVertexBytes(&u,length:MemoryLayout<StampUniforms>.stride,index:1)
-            encoder.setFragmentBytes(&u,length:MemoryLayout<StampUniforms>.stride,index:1)
-            stroke.segments.withUnsafeBufferPointer { buffer in
-                guard let base=buffer.baseAddress else { return }
-                var offset=maskCount
-                while offset<buffer.count {
-                    let count=min(128,buffer.count-offset)
-                    encoder.setVertexBytes(base.advanced(by:offset),length:count*stride,index:0)
-                    encoder.drawPrimitives(type:.triangle,vertexStart:0,vertexCount:6,instanceCount:count)
-                    offset+=count
-                }
-            }
+            let threads=MTLSize(width:8,height:8,depth:1)
+            encoder.dispatchThreadgroups(MTLSize(width:(rect.size.width+7)/8,height:(rect.size.height+7)/8,depth:1),
+                                        threadsPerThreadgroup:threads)
             encoder.endEncoding()
         }
-        // Native-resolution R8 core, half-resolution RG8 soft halo.
-        // Broad glow shades one quarter as many pixels; edges stay crisp.
-        stamp(mask,scale:scale,isHalo:false)
-        if stroke.effect>0 { stamp(halo,scale:scale/2,isHalo:true) }
-        maskCount=stroke.segments.count
+        run(gpu.blurHorizontal,core,scratch,horizontal)
+        run(gpu.blurVertical,scratch,halo,output)
+    }
+    private func updateMask(_ stroke:MetalInkStroke,command:MTLCommandBuffer) {
+        guard let stableMask=stableMask,let mask=mask,let halo=halo else { return }
+        let fresh=maskStroke !== stroke
+        if !fresh && maskRevision==stroke.revision { return }
+        if fresh {
+            // Fast clear once per gesture. Old halo data cannot leak
+            // into blank corners of the new gesture's bounding box.
+            clearTexture(stableMask,command)
+            clearTexture(mask,command)
+            if stroke.effect>0 { clearTexture(halo,command) }
+            maskStroke=stroke; maskCount=0; previousTail = .null
+            gaussian=stroke.effect>0 ? Gaussian(near:stroke.nearSigma,far:stroke.farSigma,scale:scale/2) : nil
+        }
+        var dirty=previousTail.union(stroke.tailBounds)
+        if maskCount<stroke.stable.count {
+            for index in maskCount..<stroke.stable.count {
+                dirty=dirty.union(MetalInkStroke.bounds(of:stroke.stable[index]))
+            }
+            stamp(stroke.stable,start:maskCount,target:stableMask,stroke:stroke,command:command)
+        }
+        // Restore only the old/new provisional tail area from the stable
+        // prefix, then rasterize the replacement tail. MAX blending
+        // creates a single coverage mask with round, seamless joins.
+        if !dirty.isNull,let rect=pixelRegion(dirty.insetBy(dx:-3,dy:-3),in:mask,factor:scale),
+           let blit=command.makeBlitCommandEncoder() {
+            blit.copy(from:stableMask,sourceSlice:0,sourceLevel:0,sourceOrigin:rect.origin,sourceSize:rect.size,
+                to:mask,destinationSlice:0,destinationLevel:0,destinationOrigin:rect.origin)
+            blit.endEncoding()
+            stamp(stroke.tail,start:0,target:mask,stroke:stroke,command:command)
+            blur(dirty.insetBy(dx:-3,dy:-3),stroke:stroke,command:command)
+        }
+        maskCount=stroke.stable.count
+        previousTail=stroke.tailBounds
+        maskRevision=stroke.revision
     }
     private func savePatch(_ stroke:MetalInkStroke,region:MTLRegion,command:MTLCommandBuffer) {
         guard let ink=ink else { return }
@@ -291,7 +450,7 @@ final class MetalInkRenderer {
             if let encoder=command.makeRenderCommandEncoder(descriptor:pass(ink,clear:false)) {
                 encoder.setRenderPipelineState(stroke.tool == .eraser ? gpu.erase : gpu.commit)
                 encoder.setScissorRect(MTLScissorRect(x:rect.origin.x,y:rect.origin.y,width:rect.size.width,height:rect.size.height))
-                var u=CompositeUniforms(color:stroke.color,paper:.zero,flags:SIMD4(0,0,0,stroke.effect>0 ? 1:0))
+                var u=CompositeUniforms(color:stroke.color,paper:.zero,flags:SIMD4(0,0,0,stroke.effect>0 ? 1:0),glow:stroke.glowWeights)
                 encoder.setFragmentTexture(mask,index:0)
                 encoder.setFragmentTexture(halo,index:1)
                 encoder.setFragmentBytes(&u,length:MemoryLayout<CompositeUniforms>.stride,index:0)
@@ -339,10 +498,11 @@ final class MetalInkRenderer {
         }
     }
     func invalidateGPUCache() {
-        ink=nil; mask=nil; halo=nil
+        ink=nil; stableMask=nil; mask=nil; halo=nil; scratch=nil
         rendered.removeAll(keepingCapacity:true)
         patches.removeAll(); patchBytes=0
-        maskStroke=nil; maskCount=0; scale=0
+        maskStroke=nil; maskCount=0; maskRevision = -1
+        previousTail = .null; gaussian=nil; scale=0
     }
     // Called only on the main thread. The queue retains textures until GPU
     // execution completes; no waitUntilCompleted and no CPU pixel readback.
@@ -373,7 +533,7 @@ final class MetalInkRenderer {
         var u=CompositeUniforms(color:active?.color ?? .zero,
             paper:SIMD4(background.x*background.w,background.y*background.w,background.z*background.w,background.w),
             flags:SIMD4(hiddenHistory ? 0:1,activeRegion == nil ? 0:1,active?.tool == .eraser ? 1:0,(active?.effect ?? 0)>0 ? 1:0),
-            activeRect:activeRect)
+            activeRect:activeRect,glow:active?.glowWeights ?? .zero)
         encoder.setFragmentTexture(ink,index:0); encoder.setFragmentTexture(mask,index:1)
         encoder.setFragmentTexture(halo,index:2)
         encoder.setFragmentBytes(&u,length:MemoryLayout<CompositeUniforms>.stride,index:0)

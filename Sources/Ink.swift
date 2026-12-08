@@ -432,33 +432,67 @@ final class InkView: NSView {
         }
         stroke.raw=point; stroke.point=point; stroke.timestamp=event.timestamp
         stroke.lastRadius=radius(stroke)
-        stroke.add(from:point,radius:stroke.lastRadius,to:point,radius:stroke.lastRadius)
+        if tool == .eraser {
+            stroke.add(from:point,radius:stroke.lastRadius,to:point,radius:stroke.lastRadius)
+        } else {
+            stroke.samples.append(MetalInkSample(point:point,radius:stroke.lastRadius))
+            stroke.rebuildTail()
+        }
         active=stroke
         onHistoryChange?(); requestRender()
     }
-    private func append(_ event:NSEvent,to stroke:MetalInkStroke,finishing:Bool) {
-        let raw=convert(event.locationInWindow,from:nil)
-        let old=stroke.point
-        var next=raw
-        if stroke.tool == .inkBrush {
-            let dt=max(1.0/240,min(0.05,event.timestamp-stroke.timestamp))
-            let speed=min(6000,distance(stroke.raw,raw)/CGFloat(dt))
-            stroke.speed+=(speed-stroke.speed)*CGFloat(1-exp(-dt/0.028))
-            if stroke.pressureAllowed,!finishing,let pressure=tabletPressure(event) {
-                if !stroke.usesPressure { stroke.usesPressure=true; stroke.pressure=pressure }
-                else { stroke.pressure+=(pressure-stroke.pressure)*CGFloat(1-exp(-dt/0.018)) }
-            }
-            // Short time-based filter, with less lag at higher movement speed.
-            let tau=0.014+0.012/(1+Double(stroke.speed)/600)
-            let weight=finishing ? CGFloat(1) : CGFloat(1-exp(-dt/tau))
-            next=lerp(old,raw,weight)
+    private func append(_ event: NSEvent,to stroke: MetalInkStroke,finishing: Bool) {
+        let raw = convert(event.locationInWindow,from:nil)
+        if stroke.tool == .eraser {
+            let previous=stroke.point
+            guard distance(previous,raw) >= (finishing ? 0.001 : 0.15) else { return }
+            stroke.add(from:previous,radius:stroke.width/2,to:raw,radius:stroke.width/2)
+            stroke.point=raw; stroke.raw=raw
+            requestRender()
+            return
         }
-        var r=radius(stroke)
-        if finishing && stroke.usesPressure && distance(old,next)>0.1 { r=max(0.12,r*0.32) }
-        stroke.raw=raw; stroke.timestamp=event.timestamp
-        guard distance(old,next)>0.08 || abs(stroke.lastRadius-r)>0.04 else { return }
-        stroke.add(from:old,radius:stroke.lastRadius,to:next,radius:r)
-        stroke.point=next; stroke.lastRadius=r
+        let previous = stroke.samples[stroke.samples.count-1].point
+        let dt = max(1.0/240,min(0.05,event.timestamp-stroke.timestamp))
+        let instantSpeed = min(6000,distance(stroke.raw,raw)/CGFloat(dt))
+        let speedWeight = CGFloat(1-exp(-dt/0.028))
+        stroke.speed += (instantSpeed-stroke.speed)*speedWeight
+        if stroke.pressureAllowed,!finishing,let p = tabletPressure(event) {
+            if !stroke.usesPressure {
+                stroke.usesPressure = true; stroke.pressure = p
+                // Some drivers report tablet pressure only on the first drag.
+                if stroke.committedCount == 0 {
+                    for i in stroke.samples.indices { stroke.samples[i].radius = radius(stroke) }
+                }
+            } else {
+                let weight = CGFloat(1-exp(-dt/0.018))
+                stroke.pressure += (p-stroke.pressure)*weight
+            }
+        }
+        // Original full smoothing/trail parameters from 0.3.33.
+        let tau = 0.006+0.028+0.014
+        let alpha: CGFloat = finishing ? 1 : CGFloat(1-exp(-dt/tau))
+        let p = lerp(previous,raw,alpha)
+        let r = radius(stroke)
+        if distance(previous,p) > 0.08 || abs(stroke.samples[stroke.samples.count-1].radius-r) > 0.05 {
+            stroke.samples.append(MetalInkSample(point:p,radius:r))
+        } else if finishing && distance(previous,raw) > 0.0001 {
+            stroke.samples.append(MetalInkSample(point:raw,radius:r))
+        }
+        stroke.raw = raw; stroke.timestamp = event.timestamp
+        if finishing,stroke.tool == .inkBrush,stroke.usesPressure,stroke.samples.count > 1 {
+            // Taper only the uncommitted end, over a short physical distance.
+            // Avoid retroactively changing the body of the stroke.
+            let end = stroke.samples.count-1
+            let taperLength = max(3,min(32,stroke.width*2.4))
+            var remaining: CGFloat = 0
+            let first = min(end,stroke.committedCount+1)
+            for i in stride(from:end,through:first,by:-1) {
+                if i < end { remaining += distance(stroke.samples[i].point,stroke.samples[i+1].point) }
+                let t = min(1,remaining/taperLength)
+                stroke.samples[i].radius *= 0.24+0.76*t*t*(3-2*t)
+            }
+        }
+        stroke.rebuildTail(finished:finishing)
         requestRender()
     }
     override func mouseDragged(with event:NSEvent) {
@@ -480,6 +514,7 @@ final class InkView: NSView {
         }
         guard let stroke=active else { return }
         append(event,to:stroke,finishing:true)
+        stroke.samples.removeAll(keepingCapacity:false)
         strokes.append(stroke); active=nil
         undone.removeAll(keepingCapacity:true)
         onHistoryChange?(); requestRender()
