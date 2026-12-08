@@ -15,6 +15,72 @@ final class InkView: NSView {
     var thickness: CGFloat = 4
     var pressureEnabled = true
     var allowWindowDrag = false
+    var editingGeometry = false { didSet { if oldValue != editingGeometry { needsDisplay = true; window?.invalidateCursorRects(for:self) } } }
+    var onGeometryChange: (() -> Void)?
+    var onGeometryEnd: (() -> Void)?
+    private var geometryStart: (mouse: CGPoint, frame: CGRect, screen: CGRect, edges: Int)?
+    private let grip: CGFloat = 18
+    private func resizeEdges(at point: CGPoint) -> Int {
+        var e = 0
+        if point.x <= grip { e |= 1 }
+        else if point.x >= bounds.width-grip { e |= 2 }
+        if point.y <= grip { e |= 4 }
+        else if point.y >= bounds.height-grip { e |= 8 }
+        return e
+    }
+    override func resetCursorRects() {
+        super.resetCursorRects()
+        guard editingGeometry else { return }
+        addCursorRect(bounds,cursor:.openHand)
+        addCursorRect(CGRect(x:0,y:0,width:grip,height:bounds.height),cursor:.resizeLeftRight)
+        addCursorRect(CGRect(x:bounds.width-grip,y:0,width:grip,height:bounds.height),cursor:.resizeLeftRight)
+        addCursorRect(CGRect(x:0,y:0,width:bounds.width,height:grip),cursor:.resizeUpDown)
+        addCursorRect(CGRect(x:0,y:bounds.height-grip,width:bounds.width,height:grip),cursor:.resizeUpDown)
+        for x in [CGFloat(0),bounds.width-grip] {
+            for y in [CGFloat(0),bounds.height-grip] {
+                addCursorRect(CGRect(x:x,y:y,width:grip,height:grip),cursor:.crosshair)
+            }
+        }
+    }
+    private func drawGeometryHandles() {
+        let border = bounds.insetBy(dx:2,dy:2)
+        NSColor.systemBlue.setStroke()
+        let path = NSBezierPath(rect:border); path.lineWidth = 3; path.stroke()
+        NSColor.white.setFill()
+        for x in [CGFloat(6),bounds.midX,bounds.maxX-6] {
+            for y in [CGFloat(6),bounds.midY,bounds.maxY-6] {
+                if x == bounds.midX && y == bounds.midY { continue }
+                NSBezierPath(roundedRect:CGRect(x:x-4,y:y-4,width:8,height:8),xRadius:2,yRadius:2).fill()
+            }
+        }
+        let title = "Перетащите края или углы · внутри — перемещение" as NSString
+        let attrs: [NSAttributedString.Key:Any] = [.font:NSFont.systemFont(ofSize:13,weight:.medium),.foregroundColor:NSColor.white]
+        let size = title.size(withAttributes:attrs)
+        if bounds.width > size.width+30 {
+            let bubble = CGRect(x:bounds.midX-size.width/2-12,y:14,width:size.width+24,height:size.height+12)
+            NSColor.black.withAlphaComponent(0.75).setFill()
+            NSBezierPath(roundedRect:bubble,xRadius:7,yRadius:7).fill()
+            title.draw(at:CGPoint(x:bubble.minX+12,y:bubble.minY+6),withAttributes:attrs)
+        }
+    }
+    private func changeGeometry() {
+        guard let start = geometryStart, let window = window else { return }
+        let mouse = NSEvent.mouseLocation
+        let dx = mouse.x-start.mouse.x, dy = mouse.y-start.mouse.y
+        let f = start.frame, limit = start.screen
+        var l = f.minX,r = f.maxX,b = f.minY,t = f.maxY
+        if start.edges == 0 {
+            l = min(max(f.minX+dx,limit.minX),limit.maxX-f.width); r = l+f.width
+            b = min(max(f.minY+dy,limit.minY),limit.maxY-f.height); t = b+f.height
+        } else {
+            if start.edges & 1 != 0 { l = min(r-240,max(limit.minX,f.minX+dx)) }
+            if start.edges & 2 != 0 { r = max(l+240,min(limit.maxX,f.maxX+dx)) }
+            if start.edges & 4 != 0 { t = max(b+160,min(limit.maxY,f.maxY+dy)) }
+            if start.edges & 8 != 0 { b = min(t-160,max(limit.minY,f.minY+dy)) }
+        }
+        let next = CGRect(x:l,y:b,width:r-l,height:t-b).integral
+        if next != window.frame { window.setFrame(next,display:true); needsDisplay = true; onGeometryChange?() }
+    }
     var smoothing: CGFloat = 0.65
     var tool: DrawingTool = .pen
     var paper: NSColor? = NSColor(srgbRed: 0.11, green: 0.11, blue: 0.12, alpha: 1) { didSet { needsDisplay = true } }
@@ -43,6 +109,7 @@ final class InkView: NSView {
         if let active = active { render(active, ctx) }
         ctx.endTransparencyLayer()
         ctx.restoreGState()
+        if editingGeometry { drawGeometryHandles() }
     }
     private func render(_ stroke: Stroke, _ ctx: CGContext) {
         ctx.saveGState()
@@ -62,6 +129,10 @@ final class InkView: NSView {
         ctx.restoreGState()
     }
     override func mouseDown(with event: NSEvent) {
+        if editingGeometry, let window = window, let screen = window.screen {
+            geometryStart = (NSEvent.mouseLocation,window.frame,screen.frame,resizeEdges(at:convert(event.locationInWindow,from:nil)))
+            return
+        }
         if allowWindowDrag && event.modifierFlags.contains(.option) {
             window?.performDrag(with: event); return
         }
@@ -158,6 +229,7 @@ final class InkView: NSView {
     }
 
     override func mouseDragged(with event: NSEvent) {
+        if geometryStart != nil { if editingGeometry { changeGeometry() }; return }
         guard let stroke = active else { return }
         let p = convert(event.locationInWindow, from: nil)
         let s = strokeSmoothing
@@ -184,6 +256,7 @@ final class InkView: NSView {
         previous = filtered
     }
     override func mouseUp(with event: NSEvent) {
+        if geometryStart != nil { if editingGeometry { changeGeometry() }; geometryStart = nil; onGeometryEnd?(); return }
         guard let stroke = active else { return }
         // Keep the release coordinate even when the final drag event was
         // coalesced by AppKit. Join it to the existing path, never a new path.
