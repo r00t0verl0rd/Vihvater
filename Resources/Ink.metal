@@ -59,7 +59,21 @@ fragment float4 ink_core_fragment(StampVertex in [[stage_in]],
         distance/=max(1.0,length(float2(n.x,n.y/ratio)));
     }
     float aa=0.5/u.surface.z;
-    return float4(1.0-smoothstep(-aa,aa,distance),0,0,0);
+    float softness=u.orientation.z;
+    float coverage;
+    if(softness>0.0) {
+        // Feather INWARD from the nominal eraser boundary. The center
+        // retains full strength and 100% softness has a radial falloff
+        // over the entire radius. MAX blending unions the coverage of
+        // a gesture, so repeated samples do not accumulate density.
+        float radius=mix(in.a.z,in.b.z,t);
+        float feather=max(aa,radius*softness);
+        // Keep the 0% limit continuous with the existing antialiasing.
+        coverage=1.0-smoothstep(-feather,aa,distance);
+    } else {
+        coverage=1.0-smoothstep(-aa,aa,distance);
+    }
+    return float4(coverage,0,0,0);
 }
 
 // A separable normalized Gaussian. Each float4 is two paired linear

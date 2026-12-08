@@ -66,14 +66,15 @@ final class MetalInkStroke {
     // Restore the pre-Metal shadow scales. CGContext's blur-radius
     // convention is not identical to Gaussian sigma; use half the old
     // radius as the initial Gaussian calibration.
-    var padding:CGFloat { effect>0 ? max(nearSigma,farSigma)*3.5+8 : 3 }
+    var hasGlow:Bool { tool == .inkBrush && effect>0 }
+    var eraserFeather:CGFloat { tool == .eraser ? effect : 0 }
+    var padding:CGFloat { hasGlow ? max(nearSigma,farSigma)*3.5+8 : 3 }
     var coreBounds:CGRect { stableBounds.union(tailBounds) }
     var affectedBounds:CGRect {
         coreBounds.isNull ? .null : coreBounds.insetBy(dx:-padding,dy:-padding)
     }
     var glowWeights:SIMD4<Float> {
-        SIMD4(Float(min(1,power*(tool == .eraser ? 1 : 1.1))),
-              tool == .eraser ? 0 : Float(min(1,power*1.25)),0,0)
+        SIMD4(Float(min(1,power*1.1)),Float(min(1,power*1.25)),0,0)
     }
     init(color:NSColor,tool:DrawingTool,width:CGFloat,bend:CGFloat,effect:CGFloat,pressureAllowed:Bool,
          calligraphy:CalligraphySettings = .standard) {
@@ -87,9 +88,8 @@ final class MetalInkStroke {
         self.effect=amount
         let strength=pow(amount,0.9)
         self.power=strength
-        self.nearSigma=amount==0 ? 0 : 0.5*(tool == .eraser
-            ? max(0.5,min(48,width*0.5*strength))
-            : max(0.5,min(32,width*(0.35+0.55*strength))))
+        self.nearSigma=tool == .inkBrush && amount>0
+            ? 0.5*max(0.5,min(32,width*(0.35+0.55*strength))) : 0
         self.farSigma=tool == .inkBrush && amount>0
             ? 0.5*max(0.5,min(72,width*(0.45+2.1*strength))) : 0
         self.pressureAllowed=pressureAllowed
@@ -400,7 +400,7 @@ final class MetalInkRenderer {
               let encoder=command.makeRenderCommandEncoder(descriptor:pass(target,clear:false)) else { return }
         encoder.setRenderPipelineState(gpu.coreStamp)
         var u=StampUniforms(surface:SIMD4(Float(target.width),Float(target.height),Float(scale),Float(stroke.ratio)),
-            orientation:SIMD4(stroke.orientation.x,stroke.orientation.y,0,0))
+            orientation:SIMD4(stroke.orientation.x,stroke.orientation.y,Float(stroke.eraserFeather),0))
         encoder.setVertexBytes(&u,length:MemoryLayout<StampUniforms>.stride,index:1)
         encoder.setFragmentBytes(&u,length:MemoryLayout<StampUniforms>.stride,index:1)
         let stride=MemoryLayout<MetalInkSegment>.stride
@@ -417,7 +417,7 @@ final class MetalInkRenderer {
         encoder.endEncoding()
     }
     private func blur(_ dirty:CGRect,stroke:MetalInkStroke,command:MTLCommandBuffer) {
-        guard stroke.effect>0,let core=mask,let halo=halo,let scratch=scratch,let reduced=reducedMask,
+        guard stroke.hasGlow,let core=mask,let halo=halo,let scratch=scratch,let reduced=reducedMask,
               let kernel=gaussian,!kernel.taps.isEmpty,
               let changed=pixelRegion(dirty,in:reduced,factor:scale/2),
               let output=pixelRegion(dirty.insetBy(dx:-stroke.padding,dy:-stroke.padding),in:halo,factor:scale/2) else { return }
@@ -462,12 +462,12 @@ final class MetalInkRenderer {
             // into blank corners of the new gesture's bounding box.
             clearTexture(stableMask,command)
             clearTexture(mask,command)
-            if stroke.effect>0 {
+            if stroke.hasGlow {
                 clearTexture(halo,command)
                 clearTexture(reduced,command)
             }
             maskStroke=stroke; maskCount=0; previousTail = .null
-            gaussian=stroke.effect>0 ? Gaussian(near:stroke.nearSigma,far:stroke.farSigma,scale:scale/2) : nil
+            gaussian=stroke.hasGlow ? Gaussian(near:stroke.nearSigma,far:stroke.farSigma,scale:scale/2) : nil
         }
         var dirty=previousTail.union(stroke.tailBounds)
         if maskCount<stroke.stable.count {
@@ -513,7 +513,7 @@ final class MetalInkRenderer {
             if let encoder=command.makeRenderCommandEncoder(descriptor:pass(ink,clear:false)) {
                 encoder.setRenderPipelineState(stroke.tool == .eraser ? gpu.erase : gpu.commit)
                 encoder.setScissorRect(MTLScissorRect(x:rect.origin.x,y:rect.origin.y,width:rect.size.width,height:rect.size.height))
-                var u=CompositeUniforms(color:stroke.color,paper:.zero,flags:SIMD4(0,0,0,stroke.effect>0 ? 1:0),glow:stroke.glowWeights)
+                var u=CompositeUniforms(color:stroke.color,paper:.zero,flags:SIMD4(0,0,0,stroke.hasGlow ? 1:0),glow:stroke.glowWeights)
                 encoder.setFragmentTexture(mask,index:0)
                 encoder.setFragmentTexture(halo,index:1)
                 encoder.setFragmentBytes(&u,length:MemoryLayout<CompositeUniforms>.stride,index:0)
@@ -595,7 +595,7 @@ final class MetalInkRenderer {
         } else { activeRect = .zero }
         var u=CompositeUniforms(color:active?.color ?? .zero,
             paper:SIMD4(background.x*background.w,background.y*background.w,background.z*background.w,background.w),
-            flags:SIMD4(hiddenHistory ? 0:1,activeRegion == nil ? 0:1,active?.tool == .eraser ? 1:0,(active?.effect ?? 0)>0 ? 1:0),
+            flags:SIMD4(hiddenHistory ? 0:1,activeRegion == nil ? 0:1,active?.tool == .eraser ? 1:0,active?.hasGlow == true ? 1:0),
             activeRect:activeRect,glow:active?.glowWeights ?? .zero)
         encoder.setFragmentTexture(ink,index:0); encoder.setFragmentTexture(mask,index:1)
         encoder.setFragmentTexture(halo,index:2)
@@ -674,8 +674,9 @@ final class MetalInkRenderer {
         let near=g.weights.x+2*g.taps.reduce(Float(0)) { $0+$1.y }
         let far=g.weights.y+2*g.taps.reduce(Float(0)) { $0+$1.w }
         try check(abs(near-1)<0.00001 && abs(far-1)<0.00001,"normalized Gaussian weights")
-        let eraserKernel=Gaussian(near:4,far:0,scale:1)
-        try check(eraserKernel.weights.y==0 && eraserKernel.taps.allSatisfy { $0.w==0 },"eraser single blur")
+        let softEraser=MetalInkStroke(color:.black,tool:.eraser,width:40,bend:0,effect:1,pressureAllowed:false)
+        try check(softEraser.eraserFeather==1 && !softEraser.hasGlow &&
+                  softEraser.nearSigma==0 && softEraser.farSigma==0,"eraser uses feather, not glow")
         print("Ink geometry and Gaussian tests passed.")
         guard MTLCreateSystemDefaultDevice() != nil else {
             print("Metal GPU unavailable; offscreen test skipped.")
@@ -688,7 +689,7 @@ final class MetalInkRenderer {
             throw CaptureFailure.message("Ink regression: GPU allocation")
         }
         let size=256,row=size*4,bytes=row*size
-        guard let buffer=renderer.device.makeBuffer(length:bytes*3,options:.storageModeShared) else {
+        guard let buffer=renderer.device.makeBuffer(length:bytes*8,options:.storageModeShared) else {
             throw CaptureFailure.message("Ink regression: readback allocation")
         }
         func snapshot(_ slot:Int) throws {
@@ -712,6 +713,27 @@ final class MetalInkRenderer {
         try snapshot(1)
         try check(renderer.restoreLast(command:command),"GPU history patch")
         try snapshot(2)
+        // Uniform opaque ink under the eraser: measure the actual
+        // radial opacity profile rather than confusing it with brush glow.
+        let stripe=MetalInkStroke(color:.white,tool:.inkBrush,width:50,bend:0,effect:0,pressureAllowed:false)
+        stripe.add(from:CGPoint(x:30,y:180),radius:25,to:CGPoint(x:220,y:180),radius:25)
+        renderer.commitStroke(stripe,command:command)
+        try snapshot(3)
+        let eraserCenter=CGPoint(x:128,y:180)
+        for (index,softness) in [CGFloat(0),0.5,1].enumerated() {
+            let e=MetalInkStroke(color:NSColor.black.withAlphaComponent(0.5),tool:.eraser,
+                width:40,bend:0,effect:softness,pressureAllowed:false)
+            e.add(from:eraserCenter,radius:20,to:eraserCenter,radius:20)
+            // Duplicate coverage must not increase erasure.
+            e.add(from:eraserCenter,radius:20,to:eraserCenter,radius:20)
+            renderer.commitStroke(e,command:command)
+            try snapshot(4+index)
+            try check(renderer.restoreLast(command:command),"soft eraser undo")
+        }
+        let full=MetalInkStroke(color:.black,tool:.eraser,width:40,bend:0,effect:1,pressureAllowed:false)
+        full.add(from:eraserCenter,radius:20,to:eraserCenter,radius:20)
+        renderer.commitStroke(full,command:command)
+        try snapshot(7)
         command.commit()
         command.waitUntilCompleted()
         try check(command.status == .completed,"GPU command: "+(command.error?.localizedDescription ?? "unknown"))
@@ -722,7 +744,19 @@ final class MetalInkRenderer {
         try check(haloLeft>0 && haloLeft<200 && abs(haloLeft-haloRight)<=3,"symmetric soft halo")
         try check(abs(alpha(64,64,1)-128)<=2,"50 percent eraser")
         try check(alpha(64,64,2)==alpha(64,64,0),"undo restores pixels")
-        print("Metal offscreen halo, eraser and undo tests passed.")
+        try check(alpha(128,180,3)==255 && alpha(143,180,3)==255,"uniform test ink")
+        let hardEdge=alpha(143,180,4)
+        let mediumEdge=alpha(143,180,5)
+        let softEdge=alpha(143,180,6)
+        try check(abs(hardEdge-128)<=2 && mediumEdge>hardEdge+20 && softEdge>mediumEdge+15,
+                  "eraser softness must increase feathering inside nominal radius")
+        for slot in 4...6 {
+            try check(abs(alpha(128,180,slot)-128)<=2,"density independent of softness and repeated samples")
+            try check(alpha(151,180,slot)==255,"no erasure outside nominal diameter")
+        }
+        try check(alpha(128,180,7)<=2 && alpha(143,180,7)>100 && alpha(143,180,7)<255,
+                  "full-density soft eraser clears center and feathers edge")
+        print("Metal offscreen halo, eraser softness, density and undo tests passed.")
     }
 
 }
