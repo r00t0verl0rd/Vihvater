@@ -49,7 +49,9 @@ final class App: NSObject, NSApplicationDelegate, NSWindowDelegate, NSPopoverDel
     private var boardInk = NSColor.white
     private var overlayInk = NSColor.systemBlue
     private var toolControl: NSSegmentedControl?
-    private var paperWell: NSColorWell?
+    private var paperButton: PaletteTargetButton?
+    private var paletteLabel: NSTextField?
+    private var editingPaper = false
     private var sizeMenu: NSPopUpButton?
     private var boardSizeLabel: NSTextField?
     private var resizeButton: NSButton?
@@ -66,7 +68,13 @@ final class App: NSObject, NSApplicationDelegate, NSWindowDelegate, NSPopoverDel
     private var glowLabel: NSTextField?
     private var glowIntensity: CGFloat = 1
     private var opacityLabel: NSTextField?
-    private var selectedHue: CGFloat = 0.6
+    private var inkHue: CGFloat = 0.6
+    private var paperHue: CGFloat = 0.6
+    private var selectedHue: CGFloat {
+        get { editingPaper ? paperHue : inkHue }
+        set { if editingPaper { paperHue = newValue } else { inkHue = newValue } }
+    }
+    private var paletteColor: NSColor { editingPaper ? boardPaper : currentColor }
     private var recordButton: NSButton?
     private var isBoard: Bool { mode.indexOfSelectedItem == 0 }
     private var isFullScreenMode: Bool { mode.indexOfSelectedItem == 2 }
@@ -359,7 +367,7 @@ final class App: NSObject, NSApplicationDelegate, NSWindowDelegate, NSPopoverDel
         regionBorder?.orderOut(nil); regionBorder = nil; regionBorderView = nil
         canvas?.orderOut(nil); canvas = nil
         toolbar?.orderOut(nil); toolbar = nil
-        toolControl = nil; paperWell = nil; sizeMenu = nil; recordButton = nil; pressureToggle = nil; settingsButton = nil; openButton = nil
+        toolControl = nil; paperButton = nil; paletteLabel = nil; editingPaper = false; sizeMenu = nil; recordButton = nil; pressureToggle = nil; settingsButton = nil; openButton = nil
         clearCanvasButton = nil; closeCanvasButton = nil
         ink = nil; region = nil
         boardSizeLabel = nil; resizeButton = nil; brushLabel = nil; brushWidthSlider = nil
@@ -371,6 +379,7 @@ final class App: NSObject, NSApplicationDelegate, NSWindowDelegate, NSPopoverDel
         rememberBoardSize()
         canvas?.orderOut(nil)
         closeSettings()
+        setPaletteTarget(paper:false)
         updateBoardSizeLabel()
         toolbar?.orderFrontRegardless()
     }
@@ -527,37 +536,63 @@ final class App: NSObject, NSApplicationDelegate, NSWindowDelegate, NSPopoverDel
         syncColorControls()
     }
     private func syncColorControls() {
-        let c = colorComponents(currentColor)
+        let c = colorComponents(paletteColor)
         if c.s > 0.001 && c.b > 0.001 { selectedHue = c.h }
         hueStrip?.hue = selectedHue
         colorField?.hue = selectedHue
         colorField?.saturation = c.s
         colorField?.brightness = c.b
-        colorPreview?.color = currentColor
-        opacitySlider?.doubleValue = Double(c.a)*100
-        opacityLabel?.stringValue = String(format:"%.0f%%",Double(c.a)*100)
+        colorPreview?.color = paletteColor
+        colorPreview?.toolTip = editingPaper ? "Текущий цвет фона" : "Текущий цвет чернил"
+        paletteLabel?.stringValue = editingPaper ? "Фон" : "Цвет"
+        paletteLabel?.textColor = editingPaper ? .controlAccentColor : .secondaryLabelColor
+        paperButton?.color = boardPaper
+        paperButton?.state = editingPaper ? .on : .off
+        paperButton?.needsDisplay = true
+        // The paper is always opaque. Keep the ink opacity unchanged while
+        // choosing its background, and restore the ink controls on return.
+        let alpha = currentColor.alphaComponent
+        opacitySlider?.isEnabled = !editingPaper
+        opacitySlider?.doubleValue = Double(alpha)*100
+        opacityLabel?.stringValue = String(format:"%.0f%%",Double(alpha)*100)
+    }
+    private func setPaletteTarget(paper: Bool) {
+        editingPaper = paper && isBoard
+        syncColorControls()
+    }
+    @objc func togglePaperPalette(_ sender: NSButton) {
+        guard isBoard,!busy,dialogDepth == 0 else {
+            sender.state = editingPaper ? .on : .off
+            return
+        }
+        setPaletteTarget(paper:!editingPaper)
+    }
+    private func setPaletteColor(_ color: NSColor) {
+        if editingPaper { setPaper(color) }
+        else { setInkColor(color) }
     }
     private func selectHue(_ color: NSColor) {
         let newHue = colorComponents(color).h
-        let c = colorComponents(currentColor)
+        let c = colorComponents(paletteColor)
         selectedHue = newHue
         // A hue click after black/white selects a visible saturated color.
         let sat = c.s < 0.01 || c.b < 0.01 ? 1 : c.s
         let bright = c.b < 0.01 ? 1 : c.b
-        setInkColor(NSColor(hue:newHue,saturation:sat,brightness:bright,alpha:c.a))
+        setPaletteColor(NSColor(hue:newHue,saturation:sat,brightness:bright,alpha:c.a))
     }
     @objc func opacityChanged(_ sender: NSSlider) {
+        guard !editingPaper else { return }
         setInkColor(currentColor.withAlphaComponent(CGFloat(sender.doubleValue/100)))
     }
     private func setPaper(_ color: NSColor) {
         guard isBoard, let rgb = color.usingColorSpace(.sRGB) else { return }
         let opaque = rgb.withAlphaComponent(1)
-        if boardInk == contrastingInk(boardPaper) { setInkColor(contrastingInk(opaque)) }
+        // Background edits must not silently alter the selected ink color.
         boardPaper = opaque; ink?.paper = opaque; ink?.needsDisplay = true
-        canvas?.backgroundColor = opaque; paperWell?.color = opaque
+        canvas?.backgroundColor = opaque
         defaults.set([Double(rgb.redComponent), Double(rgb.greenComponent), Double(rgb.blueComponent)], forKey: "boardPaper")
+        syncColorControls()
     }
-    @objc func paperChanged(_ sender: NSColorWell) { setPaper(sender.color) }
     private func updateBoardSizeLabel() {
         let visible = canvas?.isVisible == true
         clearCanvasButton?.isEnabled = visible && !busy
@@ -696,7 +731,7 @@ final class App: NSObject, NSApplicationDelegate, NSWindowDelegate, NSPopoverDel
         field.toolTip = "Насыщенность / яркость"
         field.onChange = { [weak self] sat,val in
             guard let self = self else { return }
-            self.setInkColor(NSColor(hue:self.selectedHue,saturation:sat,brightness:val,alpha:self.currentColor.alphaComponent))
+            self.setPaletteColor(NSColor(hue:self.selectedHue,saturation:sat,brightness:val,alpha:self.paletteColor.alphaComponent))
         }
         let preview = InkColorPreview(frame:.zero); colorPreview = preview
         preview.widthAnchor.constraint(equalToConstant:ToolbarStyle.height).isActive = true; preview.heightAnchor.constraint(equalToConstant:ToolbarStyle.height).isActive = true
@@ -721,6 +756,9 @@ final class App: NSObject, NSApplicationDelegate, NSWindowDelegate, NSPopoverDel
         recordButton = record
         let toolGroup = group("Рисование",[tools,undoButton,redoButton])
         let palette = group("Цвет",[strip,field,preview])
+        paletteLabel = palette.arrangedSubviews.first as? NSTextField
+        paletteLabel?.widthAnchor.constraint(equalToConstant:34).isActive = true
+        preview.onSelectInk = { [weak self] in self?.setPaletteTarget(paper:false) }
         let actions = row([config,record])
         let width = slider(Double(thickness),1,24,#selector(widthChanged(_:)),"Толщина · [ уменьшить / ] увеличить",72)
         brushWidthSlider = width
@@ -742,9 +780,14 @@ final class App: NSObject, NSApplicationDelegate, NSWindowDelegate, NSPopoverDel
             boardControls.append(open)
         }
         if isBoard {
-            let well = NSColorWell(frame:.zero); well.color = boardPaper; well.target = self
-            well.action = #selector(paperChanged(_:)); well.toolTip = "Цвет фона"
-            well.widthAnchor.constraint(equalToConstant:ToolbarStyle.height).isActive = true; well.heightAnchor.constraint(equalToConstant:ToolbarStyle.height).isActive = true; paperWell = well
+            let well = PaletteTargetButton(title:"Фон",target:self,action:#selector(togglePaperPalette(_:)))
+            well.setButtonType(.pushOnPushOff)
+            well.isBordered = false
+            well.color = boardPaper
+            well.toolTip = "Редактировать фон в общей палитре. Повторное нажатие — цвет чернил."
+            well.widthAnchor.constraint(equalToConstant:ToolbarStyle.height).isActive = true
+            well.heightAnchor.constraint(equalToConstant:ToolbarStyle.height).isActive = true
+            paperButton = well
             let sizes = NSPopUpButton(); sizes.controlSize = .large
             sizes.heightAnchor.constraint(equalToConstant:ToolbarStyle.height).isActive = true
             sizes.widthAnchor.constraint(equalToConstant:94).isActive = true
@@ -819,6 +862,7 @@ final class App: NSObject, NSApplicationDelegate, NSWindowDelegate, NSPopoverDel
     private func chooseTool(_ tool: DrawingTool) {
         if resizeMode { finishResize() }
         currentTool = tool; ink?.tool = tool
+        setPaletteTarget(paper:false)
         glowSlider?.isEnabled = tool == .inkBrush
         toolControl?.selectedSegment = tool.rawValue
         brushLabel?.stringValue = strokeWidthText()
@@ -996,6 +1040,7 @@ final class App: NSObject, NSApplicationDelegate, NSWindowDelegate, NSPopoverDel
         settingsButton?.isEnabled = !value && !recording
         openButton?.isEnabled = !value && !recording
         recordButton?.isEnabled = !value
+        paperButton?.isEnabled = !value
         sizeMenu?.isEnabled = !value && !recording
         resizeButton?.isEnabled = !value && !recording
         ink?.allowWindowDrag = isBoard && !value && !recording

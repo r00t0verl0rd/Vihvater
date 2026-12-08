@@ -654,6 +654,9 @@ final class InkColorField: NSView {
 
 final class InkColorPreview: NSView {
     var color = NSColor.white { didSet { needsDisplay = true } }
+    var onSelectInk: (() -> Void)?
+    override func acceptsFirstMouse(for event: NSEvent?) -> Bool { true }
+    override func mouseDown(with event: NSEvent) { onSelectInk?() }
     override func draw(_ dirtyRect: NSRect) {
         let track = ToolbarStyle.track(bounds)
         guard track.width > 0,track.height > 0 else { return }
@@ -671,6 +674,23 @@ final class InkColorPreview: NSView {
         color.setFill(); path.fill()
         NSGraphicsContext.restoreGraphicsState()
         ToolbarStyle.border(track)
+    }
+}
+
+// This is an ordinary toggle button, not NSColorWell: it selects the
+// destination of the shared toolbar palette and never opens NSColorPanel.
+final class PaletteTargetButton: NSButton {
+    var color = NSColor.black { didSet { needsDisplay = true } }
+    override func draw(_ dirtyRect: NSRect) {
+        let track = ToolbarStyle.track(bounds)
+        let active = state == .on
+        let outer = ToolbarStyle.shape(track)
+        (active ? NSColor.controlAccentColor : NSColor.separatorColor).setStroke()
+        outer.lineWidth = active ? 2.5 : 1
+        outer.stroke()
+        let inner = track.insetBy(dx:4,dy:4)
+        color.withAlphaComponent(isEnabled ? 1 : 0.45).setFill()
+        NSBezierPath(roundedRect:inner,xRadius:5,yRadius:5).fill()
     }
 }
 
