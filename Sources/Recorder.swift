@@ -11,6 +11,27 @@ enum CaptureFailure: LocalizedError {
     var errorDescription: String? { if case let .message(s) = self { return s }; return nil }
 }
 
+// HEVC coding efficiency controls, separate from the average bitrate.
+// Fast preserves the existing low-latency, low-overhead recording mode.
+enum VideoCompression: Int, CaseIterable {
+    case fast, balanced, strong
+    var title: String {
+        switch self {
+        case .fast: return "Быстрое"
+        case .balanced: return "Сбалансированное"
+        case .strong: return "Сильное"
+        }
+    }
+    var keyFrameSeconds: Int {
+        switch self {
+        case .fast: return 2
+        case .balanced: return 4
+        case .strong: return 8
+        }
+    }
+    var allowFrameReordering: Bool { self != .fast }
+}
+
 // The stream and microphone callbacks share one serial queue. Only that queue
 // mutates the writer; no polling loop or frame copying in the capture path.
 final class Recorder: NSObject, SCStreamOutput, SCStreamDelegate, AVCaptureAudioDataOutputSampleBufferDelegate, @unchecked Sendable {
@@ -38,7 +59,8 @@ final class Recorder: NSObject, SCStreamOutput, SCStreamDelegate, AVCaptureAudio
     private var gain: Float = 1
 
     func start(filter: SCContentFilter, configuration: SCStreamConfiguration,
-               bitrate: Int, fps: Int, microphone: AVCaptureDevice?, gainDB: Double, url: URL) async throws {
+               bitrate: Int, fps: Int, compression: VideoCompression,
+               microphone: AVCaptureDevice?, gainDB: Double, url: URL) async throws {
         let w = try AVAssetWriter(outputURL: url, fileType: .mp4)
         w.shouldOptimizeForNetworkUse = true
         let settings: [String: Any] = [
@@ -51,8 +73,8 @@ final class Recorder: NSObject, SCStreamOutput, SCStreamDelegate, AVCaptureAudio
             AVVideoCompressionPropertiesKey: [
                 AVVideoAverageBitRateKey: bitrate,
                 AVVideoExpectedSourceFrameRateKey: fps,
-                AVVideoMaxKeyFrameIntervalKey: fps * 2,
-                AVVideoAllowFrameReorderingKey: false
+                AVVideoMaxKeyFrameIntervalKey: fps * compression.keyFrameSeconds,
+                AVVideoAllowFrameReorderingKey: compression.allowFrameReordering
             ]
         ]
         guard w.canApply(outputSettings: settings, forMediaType: .video) else {
@@ -237,8 +259,8 @@ final class Recorder: NSObject, SCStreamOutput, SCStreamDelegate, AVCaptureAudio
     }
 }
 
-func outputSize(_ source: CGSize, maxHeight: Int) -> (Int, Int) {
-    let factor = maxHeight == 0 ? 1 : min(1, CGFloat(maxHeight) / max(1, source.height))
+func outputSize(_ source: CGSize, percent: Int) -> (Int, Int) {
+    let factor = CGFloat(max(1,min(100,percent))) / 100
     // HEVC 4:2:0 requires even dimensions.
     return (max(2, Int(source.width * factor) / 2 * 2),
             max(2, Int(source.height * factor) / 2 * 2))

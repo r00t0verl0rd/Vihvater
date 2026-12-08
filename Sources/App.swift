@@ -16,13 +16,14 @@ final class App: NSObject, NSApplicationDelegate, NSWindowDelegate, NSPopoverDel
     private let micGainLabel = NSTextField(labelWithString: "+0 дБ")
     private let micMeter = NSLevelIndicator()
     private let micCheck = NSButton(title: "Проверить",target: nil,action: nil)
-    private let micHint = NSTextField(labelWithString: "Проверка без сохранения звука")
     private var micPreview: MicPreview?
     private var micGeneration = 0
     private var previewRequested = false
     private var rawPeak: Double = 0
     let mode = NSPopUpButton(), monitor = NSPopUpButton(), microphone = NSPopUpButton()
     let resolution = NSPopUpButton(), fps = NSPopUpButton(), bitrate = NSPopUpButton()
+    private let compression = NSPopUpButton()
+    private let resolutionPercentages = [100,75,50,40,20]
     let defaults = UserDefaults.standard
     var screens: [NSScreen] = []
     var microphones: [AVCaptureDevice] = []
@@ -123,10 +124,17 @@ final class App: NSObject, NSApplicationDelegate, NSWindowDelegate, NSPopoverDel
         settingsPopover.behavior = .transient
         settingsPopover.delegate = self
         mode.addItems(withTitles: ["Холст", "Область экрана", "Весь монитор"])
-        resolution.addItems(withTitles: ["720p","1080p","1440p","2160p","Исходное"])
+        resolution.addItems(withTitles: resolutionPercentages.map { $0 == 100 ? "Исходное (100%)" : "\($0)%" })
         fps.addItems(withTitles: ["15","24","30","60"])
         bitrate.addItems(withTitles: ["0.8 Мбит/с","2 Мбит/с","4 Мбит/с","8 Мбит/с"])
-        for (control,key,fallback) in [(mode,"mode",0),(resolution,"resolution",1),(fps,"fps",2),(bitrate,"bitrate",1)] {
+        compression.addItems(withTitles: VideoCompression.allCases.map { $0.title })
+        compression.toolTip = "Быстрое — без переупорядочивания кадров; сбалансированное и сильное — более длинные группы кадров HEVC"
+        bitrate.toolTip = "Целевой средний битрейт видео; фактический размер зависит от содержимого"
+        resolution.toolTip = "Процент исходной ширины и высоты, с сохранением пропорций"
+        // Old resolution stored an index into absolute height presets.
+        // Never reinterpret that index as a percentage.
+        defaults.removeObject(forKey:"resolution")
+        for (control,key,fallback) in [(mode,"mode",0),(resolution,"resolutionScaleIndex",0),(fps,"fps",2),(bitrate,"bitrate",1),(compression,"compressionMode",0)] {
             let index = defaults.object(forKey: key) == nil ? fallback : defaults.integer(forKey: key)
             control.selectItem(at: max(0,min(control.numberOfItems-1,index)))
             control.target = self; control.action = #selector(changed(_:))
@@ -174,7 +182,6 @@ final class App: NSObject, NSApplicationDelegate, NSWindowDelegate, NSPopoverDel
         micMeter.levelIndicatorStyle = .continuousCapacity
         micMeter.widthAnchor.constraint(equalToConstant: 140).isActive = true
         micCheck.target = self; micCheck.action = #selector(toggleMicPreview)
-        micHint.font = .systemFont(ofSize: 11)
         refreshDevices()
         updateMicMeter()
         let refresh = NSButton(title: "Обновить устройства", target: self, action: #selector(refreshDevices))
@@ -184,7 +191,7 @@ final class App: NSObject, NSApplicationDelegate, NSWindowDelegate, NSPopoverDel
         let heading = NSTextField(labelWithString: "Настройки записи")
         heading.font = .systemFont(ofSize: 19, weight: .semibold)
         stack.addArrangedSubview(heading)
-        for (label,control) in [("Режим",mode),("Монитор",monitor),("Микрофон",microphone),("Разрешение",resolution),("Кадры в секунду",fps),("HEVC / H.265",bitrate)] {
+        for (label,control) in [("Режим",mode),("Монитор",monitor),("Микрофон",microphone),("Разрешение",resolution),("Кадры в секунду",fps),("Битрейт HEVC",bitrate),("Сжатие",compression)] {
             let title = NSTextField(labelWithString: label)
             title.widthAnchor.constraint(equalToConstant: 145).isActive = true
             control.widthAnchor.constraint(equalToConstant: 240).isActive = true
@@ -198,7 +205,6 @@ final class App: NSObject, NSApplicationDelegate, NSWindowDelegate, NSPopoverDel
                 let levelTitle = NSTextField(labelWithString:"Уровень микрофона")
                 levelTitle.widthAnchor.constraint(equalToConstant: 145).isActive = true
                 stack.addArrangedSubview(NSStackView(views:[levelTitle,micMeter,micCheck]))
-                stack.addArrangedSubview(micHint)
             }
         }
         if let last = stack.arrangedSubviews.last { stack.setCustomSpacing(12,after:last) }
@@ -309,10 +315,10 @@ final class App: NSObject, NSApplicationDelegate, NSWindowDelegate, NSPopoverDel
         micGainLabel.stringValue = String(format:"+%.0f дБ",micGain.doubleValue)
         let amplified = rawPeak * pow(10,micGain.doubleValue/20)
         micMeter.doubleValue = min(1,amplified)
-        micHint.stringValue = previewRequested
-            ? (amplified >= 0.99 ? "Перегрузка — уменьшите усиление" : "Говорите обычным голосом")
-            : "Проверка без сохранения звука"
-        micHint.textColor = previewRequested && amplified >= 0.99 ? .systemRed : .secondaryLabelColor
+        // The level indicator itself shows clipping. Keep the warning
+        // available as a tooltip without a permanent text row.
+        let hint = previewRequested && amplified >= 0.99 ? "Перегрузка — уменьшите усиление" : "Уровень микрофона"
+        if micMeter.toolTip != hint { micMeter.toolTip = hint }
     }
     @objc func toggleMicPreview() {
         if previewRequested { stopMicPreview(); return }
@@ -357,7 +363,7 @@ final class App: NSObject, NSApplicationDelegate, NSWindowDelegate, NSPopoverDel
         else if !busy { closeCanvas(); refreshDevices(); if let screen = selectedScreen { createToolbar(screen: screen) } }
     }
     @objc func changed(_ sender: NSPopUpButton) {
-        for (control,key) in [(mode,"mode"),(resolution,"resolution"),(fps,"fps"),(bitrate,"bitrate")] {
+        for (control,key) in [(mode,"mode"),(resolution,"resolutionScaleIndex"),(fps,"fps"),(bitrate,"bitrate"),(compression,"compressionMode")] {
             defaults.set(control.indexOfSelectedItem,forKey:key)
         }
         if let s = selectedScreen { defaults.set(String(displayID(s)), forKey:"display") }
@@ -1267,7 +1273,7 @@ final class App: NSObject, NSApplicationDelegate, NSWindowDelegate, NSPopoverDel
     }
     func setBusy(_ value: Bool) {
         busy = value
-        for c in [mode,monitor,microphone,resolution,fps,bitrate] { c.isEnabled = !value && !recording }
+        for c in [mode,monitor,microphone,resolution,fps,bitrate,compression] { c.isEnabled = !value && !recording }
         stopItem.isEnabled = !value
         updateMicControls()
         settingsButton?.isEnabled = !value && !recording
@@ -1335,8 +1341,9 @@ final class App: NSObject, NSApplicationDelegate, NSWindowDelegate, NSPopoverDel
                     source = CGSize(width: screen.frame.width * screen.backingScaleFactor,height: screen.frame.height * screen.backingScaleFactor)
                 }
             }
-            let limits = [720,1080,1440,2160,0]
-            let (w,h) = outputSize(source,maxHeight:limits[resolution.indexOfSelectedItem])
+            let percent = resolutionPercentages[resolution.indexOfSelectedItem]
+            let (w,h) = outputSize(source,percent:percent)
+            let compressionMode = VideoCompression(rawValue:compression.indexOfSelectedItem) ?? .fast
             let frameRate = [15,24,30,60][fps.indexOfSelectedItem]
             config.width = w; config.height = h
             config.minimumFrameInterval = CMTime(value:1,timescale:Int32(frameRate))
@@ -1345,7 +1352,7 @@ final class App: NSObject, NSApplicationDelegate, NSWindowDelegate, NSPopoverDel
             let deviceIndex = microphone.indexOfSelectedItem-1
             let device = microphones.indices.contains(deviceIndex) ? microphones[deviceIndex] : nil
             let r = Recorder(onFailure: { [weak self] _ in Task { @MainActor in if self?.recording == true { await self?.stopRecording() } } })
-            try await r.start(filter:filter,configuration:config,bitrate:[800000,2000000,4000000,8000000][bitrate.indexOfSelectedItem],fps:frameRate,microphone:device,gainDB:micGain.doubleValue,url:url)
+            try await r.start(filter:filter,configuration:config,bitrate:[800000,2000000,4000000,8000000][bitrate.indexOfSelectedItem],fps:frameRate,compression:compressionMode,microphone:device,gainDB:micGain.doubleValue,url:url)
             recorder = r; recording = true; started = Date()
             regionBorderView?.recording = true
             stopItem.title = "Остановить запись"; recordButton?.title = "Стоп"
