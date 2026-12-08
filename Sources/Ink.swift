@@ -35,9 +35,17 @@ final class InkView: NSView {
         var timestamp: TimeInterval = 0
         var pressure: CGFloat = 0.5
         var speed: CGFloat = 0
+        // A tight luminous core plus a broader halo. Width and strength
+        // are independent of the stroke's physical geometry.
+        var glowPower: CGFloat { pow(max(0,min(1,glow)),0.9) }
+        var nearBlur: CGFloat { max(0.5,width*(0.35+0.55*glowPower)) }
+        var farBlur: CGFloat { max(0.5,width*(0.45+2.1*glowPower)) }
+        var glowPadding: CGFloat {
+            tool == .inkBrush && glow > 0 ? ceil(farBlur*3+4) : 0
+        }
         var bounds: CGRect {
             let b = committedBounds.union(tailBounds)
-            return tool == .inkBrush ? b.insetBy(dx:-width*0.8-4,dy:-width*0.8-4) : b
+            return b.insetBy(dx:-glowPadding,dy:-glowPadding)
         }
         init(color: NSColor, width: CGFloat, tool: DrawingTool,
              smoothing: CGFloat, pressureAllowed: Bool, glow: CGFloat) {
@@ -334,12 +342,27 @@ final class InkView: NSView {
         // Opacity is applied once, not once for every input sample.
         // Glow is purely visual: keep position smoothing, pressure and
         // taper independent of this setting. Zero skips the shadow entirely.
-        if stroke.tool == .inkBrush && stroke.glow > 0 {
-            ctx.setShadow(offset:.zero,blur:max(0.5,stroke.width*0.65),
-                color:stroke.color.withAlphaComponent(stroke.color.alphaComponent*0.62*stroke.glow).cgColor)
+        func fillStroke() {
+            ctx.addPath(stroke.committed); ctx.addPath(stroke.tail)
+            ctx.fillPath(using:.winding)
         }
-        ctx.addPath(stroke.committed); ctx.addPath(stroke.tail)
-        ctx.fillPath(using:.winding)
+        if stroke.tool == .inkBrush && stroke.glow > 0 {
+            let power = stroke.glowPower
+            // Composite the two halos and opaque core as one stroke, then
+            // apply ink opacity once. Avoid dark seams or doubled core alpha.
+            ctx.setAlpha(stroke.color.alphaComponent)
+            ctx.beginTransparencyLayer(auxiliaryInfo:nil)
+            ctx.setFillColor(stroke.color.withAlphaComponent(1).cgColor)
+            ctx.setShadow(offset:.zero,blur:stroke.farBlur,
+                color:stroke.color.withAlphaComponent(min(1,power*1.25)).cgColor)
+            fillStroke()
+            ctx.setShadow(offset:.zero,blur:stroke.nearBlur,
+                color:stroke.color.withAlphaComponent(min(1,power*1.1)).cgColor)
+            fillStroke()
+            ctx.endTransparencyLayer()
+        } else {
+            fillStroke()
+        }
         ctx.restoreGState()
     }
 
@@ -455,7 +478,7 @@ final class InkView: NSView {
         stroke.tail = tail
         stroke.tailBounds = tail.isEmpty ? .null : tail.boundingBoxOfPath
         let changed = dirty.union(stroke.tailBounds)
-        invalidate(stroke.tool == .inkBrush ? changed.insetBy(dx:-stroke.width-4,dy:-stroke.width-4) : changed)
+        invalidate(changed.insetBy(dx:-stroke.glowPadding,dy:-stroke.glowPadding))
     }
 
     override func mouseDown(with event: NSEvent) {
@@ -580,7 +603,21 @@ enum ToolbarStyle {
     }
     static func border(_ rect: CGRect) {
         let path = shape(rect)
-        NSColor.separatorColor.setStroke(); path.lineWidth = 1; path.stroke()
+        NSColor.separatorColor.withAlphaComponent(0.55).setStroke(); path.lineWidth = 1; path.stroke()
+    }
+    // Fade only the outer edges, leaving the central color mapping intact.
+    // Called while the rounded track is clipped, before drawing the marker.
+    static func softenEdges(_ rect: CGRect) {
+        let edge = NSColor.black.withAlphaComponent(0.27)
+        let clear = NSColor.black.withAlphaComponent(0)
+        let fade = NSGradient(starting:edge,ending:clear)
+        let horizontal = min(9,rect.width/4)
+        let vertical = min(7,rect.height/3)
+        let midX = rect.midX, midY = rect.midY
+        fade?.draw(from:CGPoint(x:rect.minX,y:midY),to:CGPoint(x:rect.minX+horizontal,y:midY),options:[])
+        fade?.draw(from:CGPoint(x:rect.maxX,y:midY),to:CGPoint(x:rect.maxX-horizontal,y:midY),options:[])
+        fade?.draw(from:CGPoint(x:midX,y:rect.minY),to:CGPoint(x:midX,y:rect.minY+vertical),options:[])
+        fade?.draw(from:CGPoint(x:midX,y:rect.maxY),to:CGPoint(x:midX,y:rect.maxY-vertical),options:[])
     }
     static func marker(at p: CGPoint, color: NSColor) {
         let ring = NSBezierPath(ovalIn:CGRect(x:p.x-5,y:p.y-5,width:10,height:10))
@@ -603,6 +640,9 @@ final class HueStrip: NSView {
         NSGradient(colors:colors)?.draw(from:CGPoint(x:range.minX,y:range.midY),
             to:CGPoint(x:range.maxX,y:range.midY),
             options:[.drawsBeforeStartingLocation,.drawsAfterEndingLocation])
+        NSColor.black.withAlphaComponent(0.06).setFill()
+        track.fill()
+        ToolbarStyle.softenEdges(track)
         NSGraphicsContext.restoreGraphicsState()
         ToolbarStyle.border(track)
         ToolbarStyle.marker(at:CGPoint(x:range.minX+hue*range.width,y:range.midY),
@@ -635,6 +675,7 @@ final class InkColorField: NSView {
             from:CGPoint(x:range.minX,y:range.midY),to:CGPoint(x:range.maxX,y:range.midY),options:extend)
         NSGradient(starting:NSColor.black.withAlphaComponent(0),ending:.black)?.draw(
             from:CGPoint(x:range.midX,y:range.minY),to:CGPoint(x:range.midX,y:range.maxY),options:extend)
+        ToolbarStyle.softenEdges(track)
         NSGraphicsContext.restoreGraphicsState()
         ToolbarStyle.border(track)
         ToolbarStyle.marker(at:CGPoint(x:range.minX+saturation*range.width,

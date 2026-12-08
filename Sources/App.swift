@@ -52,7 +52,6 @@ final class App: NSObject, NSApplicationDelegate, NSWindowDelegate, NSPopoverDel
     private var paperButton: PaletteTargetButton?
     private var paletteLabel: NSTextField?
     private var editingPaper = false
-    private var sizeMenu: NSPopUpButton?
     private var resizeButton: NSButton?
     private var resizeMode = false
     private var brushLabel: NSTextField?
@@ -389,7 +388,7 @@ final class App: NSObject, NSApplicationDelegate, NSWindowDelegate, NSPopoverDel
         regionBorder?.orderOut(nil); regionBorder = nil; regionBorderView = nil
         canvas?.orderOut(nil); canvas = nil
         toolbar?.orderOut(nil); toolbar = nil
-        toolControl = nil; paperButton = nil; paletteLabel = nil; editingPaper = false; sizeMenu = nil; recordButton = nil; pressureToggle = nil; settingsButton = nil; openButton = nil
+        toolControl = nil; paperButton = nil; paletteLabel = nil; editingPaper = false; recordButton = nil; pressureToggle = nil; settingsButton = nil; openButton = nil
         clearCanvasButton = nil; closeCanvasButton = nil
         ink = nil; region = nil
         resizeButton = nil; brushLabel = nil; brushWidthSlider = nil
@@ -655,10 +654,24 @@ final class App: NSObject, NSApplicationDelegate, NSWindowDelegate, NSPopoverDel
         resizeMode = false
         ink?.editingGeometry = false
         resizeButton?.title = "Размер"
-        resizeButton?.state = .off
+        resizeButton?.image = NSImage(systemSymbolName:"arrow.up.left.and.arrow.down.right",accessibilityDescription:"Размер и формат холста")
+        resizeButton?.toolTip = "Размер и формат холста"
         rememberBoardSize()
     }
-    @objc func toggleBoardResize() {
+    @objc func showCanvasSizeMenu(_ sender: NSButton) {
+        guard isBoard,!recording,!busy,savePanel == nil,dialogDepth == 0 else { return }
+        if resizeMode { finishResize(); return }
+        let menu = NSMenu(title:"Размер холста")
+        for (index,title) in ["16:9","4:3","1:1","Свободный размер…"].enumerated() {
+            if index == 3 { menu.addItem(.separator()) }
+            let item = NSMenuItem(title:title,action:#selector(sizeChanged(_:)),keyEquivalent:"")
+            item.target = self
+            item.tag = index+1
+            menu.addItem(item)
+        }
+        menu.popUp(positioning:nil,at:CGPoint(x:0,y:0),in:sender)
+    }
+    private func toggleBoardResize() {
         guard isBoard,!recording,!busy else { return }
         if resizeMode { finishResize(); return }
         if canvas?.isVisible != true { prepareCanvas() }
@@ -668,14 +681,14 @@ final class App: NSObject, NSApplicationDelegate, NSWindowDelegate, NSPopoverDel
         toolbar?.orderFrontRegardless()
         resizeMode = true
         ink.editingGeometry = true
-        resizeButton?.title = "✓ Готово"
-        resizeButton?.state = .on
+        resizeButton?.title = "Готово"
+        resizeButton?.image = NSImage(systemSymbolName:"checkmark",accessibilityDescription:"Завершить изменение размера")
+        resizeButton?.toolTip = "Завершить изменение размера холста"
         syncCanvasControls()
     }
-    @objc func sizeChanged(_ sender: NSPopUpButton) {
-        let selection = sender.indexOfSelectedItem
-        sender.selectItem(at: 0)
-        guard selection > 0, isBoard,!recording,!busy else { return }
+    @objc func sizeChanged(_ sender: NSMenuItem) {
+        let selection = sender.tag
+        guard (1...4).contains(selection), isBoard,!recording,!busy,savePanel == nil,dialogDepth == 0 else { return }
         if canvas?.isVisible != true { prepareCanvas() }
         guard let canvas = canvas, let screen = selectedScreen else { return }
         if selection == 4 {
@@ -765,13 +778,13 @@ final class App: NSObject, NSApplicationDelegate, NSWindowDelegate, NSPopoverDel
         }
         tools.selectedSegment = currentTool.rawValue; toolControl = tools
         let strip = HueStrip(frame:.zero); hueStrip = strip
-        strip.widthAnchor.constraint(equalToConstant:100).isActive = true
+        strip.widthAnchor.constraint(equalToConstant:78).isActive = true
         strip.heightAnchor.constraint(equalToConstant:ToolbarStyle.height).isActive = true
         strip.toolTip = "Оттенок"; strip.onColor = { [weak self,weak strip] _ in
             if let hue = strip?.hue { self?.selectHue(hue) }
         }
         let field = InkColorField(frame:.zero); colorField = field
-        field.widthAnchor.constraint(equalToConstant:85).isActive = true
+        field.widthAnchor.constraint(equalToConstant:72).isActive = true
         field.heightAnchor.constraint(equalToConstant:ToolbarStyle.height).isActive = true
         field.toolTip = "Насыщенность / яркость"
         field.onChange = { [weak self] sat,val in
@@ -783,7 +796,7 @@ final class App: NSObject, NSApplicationDelegate, NSWindowDelegate, NSPopoverDel
         preview.toolTip = "Текущий цвет чернил"
         let opacity = slider(100,5,100,#selector(opacityChanged(_:)),"Непрозрачность",65); opacitySlider = opacity
         let opacityValue = label("100%"); opacityValue.widthAnchor.constraint(equalToConstant:36).isActive = true; opacityLabel = opacityValue
-        let glow = slider(Double(glowIntensity)*100,0,100,#selector(glowChanged(_:)),"Свечение чернил: 0% — без ореола, 100% — исходный максимум",60)
+        let glow = slider(Double(glowIntensity)*100,0,100,#selector(glowChanged(_:)),"Свечение чернил: 0% — без ореола, 100% — усиленный ореол",60)
         glowSlider = glow
         let glowValue = label(String(format:"%.0f%%",Double(glowIntensity)*100))
         glowValue.widthAnchor.constraint(equalToConstant:36).isActive = true
@@ -833,15 +846,10 @@ final class App: NSObject, NSApplicationDelegate, NSWindowDelegate, NSPopoverDel
             well.widthAnchor.constraint(equalToConstant:ToolbarStyle.height).isActive = true
             well.heightAnchor.constraint(equalToConstant:ToolbarStyle.height).isActive = true
             paperButton = well
-            let sizes = NSPopUpButton(); sizes.controlSize = .large
-            sizes.heightAnchor.constraint(equalToConstant:ToolbarStyle.height).isActive = true
-            sizes.widthAnchor.constraint(equalToConstant:94).isActive = true
-            sizes.addItems(withTitles:["Формат","16:9","4:3","1:1","Свободный размер"])
-            sizes.target = self; sizes.action = #selector(sizeChanged(_:)); sizeMenu = sizes
-            let resize = button("Размер","arrow.up.left.and.arrow.down.right",#selector(toggleBoardResize),"⌥ + край / угол — свободный размер; ⌥⇧ — сохранение пропорций")
-            resize.setButtonType(.pushOnPushOff); resizeButton = resize
-            resize.widthAnchor.constraint(equalToConstant:83).isActive = true
-            boardControls += [sizes,label("Фон"),well,resize,clearButton]
+            let resize = button(resizeMode ? "Готово" : "Размер",resizeMode ? "checkmark" : "arrow.up.left.and.arrow.down.right",#selector(showCanvasSizeMenu),"Размер и формат холста")
+            resizeButton = resize
+            resize.widthAnchor.constraint(equalToConstant:95).isActive = true
+            boardControls += [label("Фон"),well,resize,clearButton]
         } else if isFullScreenMode {
             // The whole monitor needs no region/layer selection. Drawing is
             // activated by its tool; Cursor returns normal mouse interaction.
@@ -1081,7 +1089,6 @@ final class App: NSObject, NSApplicationDelegate, NSWindowDelegate, NSPopoverDel
         openButton?.isEnabled = !value && !recording
         recordButton?.isEnabled = !value
         paperButton?.isEnabled = !value
-        sizeMenu?.isEnabled = !value && !recording
         resizeButton?.isEnabled = !value && !recording
         ink?.allowWindowDrag = isBoard && !value && !recording
         if value || recording { finishResize() }
