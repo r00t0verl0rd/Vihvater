@@ -743,6 +743,10 @@ final class ToolbarActionButton: NSButton {
     }
 }
 
+final class PenSettingsButton: NSButton {
+    override func acceptsFirstMouse(for event:NSEvent?) -> Bool { true }
+}
+
 final class KeyPanel: NSPanel {
     var onKeyboardEvent: ((NSEvent) -> Bool)?
     override var canBecomeKey: Bool { true }

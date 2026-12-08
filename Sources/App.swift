@@ -73,7 +73,7 @@ final class App: NSObject, NSApplicationDelegate, NSWindowDelegate, NSPopoverDel
     private var bendLabel: NSTextField?
     private var brushBend: CGFloat = 0
     private var calligraphy=CalligraphySettings.standard
-    private let penPopover=NSPopover()
+    private var penPanel: KeyPanel?
     private var penButton:NSButton?
     private var penSliders:[NSSlider]=[]
     private var penValues:[NSTextField]=[]
@@ -196,9 +196,6 @@ final class App: NSObject, NSApplicationDelegate, NSWindowDelegate, NSPopoverDel
         calligraphy.sensitivity=savedSetting("penSensitivity",1,0,1)
         calligraphy.minimumWidth=savedSetting("penMinimumWidth",0.025,0,0.5)
         calligraphy.taper=savedSetting("penTaper",0.76,0,1)
-        // Explicit lifetime: a focus change from a nonactivating toolbar
-        // must not dismiss the menu during the opening click.
-        penPopover.behavior = .applicationDefined
         micGain.doubleValue = max(0,min(18,defaults.double(forKey: "micGainDB")))
         micGain.target = self; micGain.action = #selector(micGainChanged(_:))
         micGain.isContinuous = true
@@ -255,6 +252,7 @@ final class App: NSObject, NSApplicationDelegate, NSWindowDelegate, NSPopoverDel
         stopItem = menu.addItem(withTitle: "Начать запись", action: #selector(toggleRecord), keyEquivalent: "")
         stopItem.target = self
         menu.addItem(withTitle: "Панель рисования", action: #selector(showTools), keyEquivalent: "").target = self
+        menu.addItem(withTitle: "Перо", action: #selector(showPenSettings), keyEquivalent: "").target = self
         menu.addItem(.separator())
         menu.addItem(withTitle: "Выход", action: #selector(quit), keyEquivalent: "q").target = self
         item.menu = menu
@@ -262,6 +260,8 @@ final class App: NSObject, NSApplicationDelegate, NSWindowDelegate, NSPopoverDel
         let appMenuItem = NSMenuItem(); main.addItem(appMenuItem)
         let appMenu = NSMenu()
         appMenu.addItem(withTitle: "Настройки", action: #selector(showSettings), keyEquivalent: ",").target = self
+        let penItem=appMenu.addItem(withTitle:"Перо",action:#selector(showPenSettings),keyEquivalent:"p")
+        penItem.target=self; penItem.keyEquivalentModifierMask=[.command,.shift]
         appMenu.addItem(withTitle: "Начать / остановить", action: #selector(toggleRecord), keyEquivalent: "r").target = self
         appMenu.addItem(withTitle: "Отменить штрих", action: #selector(undo), keyEquivalent: "z").target = self
         let redoItem = appMenu.addItem(withTitle: "Повторить штрих", action: #selector(redo), keyEquivalent: "Z")
@@ -286,7 +286,7 @@ final class App: NSObject, NSApplicationDelegate, NSWindowDelegate, NSPopoverDel
             return false
         }
         guard event.type == .keyDown, !busy, savePanel == nil, dialogDepth == 0,
-              !settingsPopover.isShown,!penPopover.isShown,
+              !settingsPopover.isShown,penPanel?.isVisible != true,
               selector == nil, currentTool != .cursor,
               let w = event.window ?? NSApp.keyWindow,
               w === canvas || w === toolbar,
@@ -424,13 +424,13 @@ final class App: NSObject, NSApplicationDelegate, NSWindowDelegate, NSPopoverDel
     private func closeSettings() {
         stopMicPreview()
         if settingsPopover.isShown { settingsPopover.performClose(nil) }
-        if penPopover.isShown { penPopover.performClose(nil) }
+        closePenSettings()
     }
-    @objc func showPenSettings(_ sender:NSButton) {
-        guard !busy,dialogDepth==0,savePanel==nil,sender.window === toolbar else { return }
-        if penPopover.isShown { penPopover.performClose(nil); return }
+    @objc func showPenSettings() {
+        guard !busy,dialogDepth==0,savePanel==nil,selector==nil else { return }
+        if penPanel?.isVisible == true { closePenSettings(); return }
         closeSettings()
-        if penPopover.contentViewController==nil {
+        if penPanel==nil {
             let heading=NSTextField(labelWithString:"Каллиграфия")
             heading.font = .systemFont(ofSize:16,weight:.semibold)
             let stack=NSStackView(views:[heading])
@@ -474,31 +474,56 @@ final class App: NSObject, NSApplicationDelegate, NSWindowDelegate, NSPopoverDel
             actions.alignment = .centerY
             actions.widthAnchor.constraint(equalToConstant:246).isActive=true
             stack.addArrangedSubview(actions)
-            let controller=NSViewController()
-            let content=NSView(frame:.zero)
+            let content=NSView(frame:CGRect(x:0,y:0,width:278,height:320))
             content.addSubview(stack)
             NSLayoutConstraint.activate([stack.leadingAnchor.constraint(equalTo:content.leadingAnchor,constant:16),
                 stack.trailingAnchor.constraint(equalTo:content.trailingAnchor,constant:-16),
                 stack.topAnchor.constraint(equalTo:content.topAnchor,constant:14),
                 stack.bottomAnchor.constraint(equalTo:content.bottomAnchor,constant:-14)])
-            controller.view=content
-            penPopover.contentViewController=controller
-            penPopover.contentSize=CGSize(width:278,height:ceil(stack.fittingSize.height)+28)
+            // An ordinary activating utility panel is independent of
+            // the nonactivating toolbar's transient-popover lifecycle.
+            let size=CGSize(width:278,height:ceil(stack.fittingSize.height)+28)
+            let panel=KeyPanel(contentRect:CGRect(origin:.zero,size:size),
+                styleMask:[.titled,.closable,.utilityWindow],backing:.buffered,defer:false)
+            panel.title="Перо"
+            panel.isReleasedWhenClosed=false
+            panel.hidesOnDeactivate=true
+            panel.level=NSWindow.Level(rawValue:NSWindow.Level.statusBar.rawValue+1)
+            panel.collectionBehavior=[.moveToActiveSpace,.fullScreenAuxiliary]
+            panel.isMovableByWindowBackground=true
+            panel.delegate=self
+            panel.contentView=content
+            panel.setContentSize(size)
+            panel.onKeyboardEvent={ [weak self] event in
+                guard event.type == .keyDown,event.keyCode==53 else { return false }
+                self?.closePenSettings()
+                return true
+            }
+            penPanel=panel
         }
+        guard let panel=penPanel else { return }
         syncPenSettings()
-        if !NSApp.isActive { NSApp.activate(ignoringOtherApps:true) }
-        toolbar?.makeKeyAndOrderFront(nil)
-        // Let activation and the originating mouse-up finish before
-        // asking AppKit to attach the popover to the actual sender.
-        DispatchQueue.main.async { [weak self,weak sender] in
-            guard let self=self,let sender=sender,sender.window === self.toolbar,
-                  self.toolbar?.isVisible==true,!self.busy,self.dialogDepth==0,
-                  self.savePanel==nil,!self.settingsPopover.isShown,!self.penPopover.isShown else { return }
-            self.penPopover.show(relativeTo:sender.bounds,of:sender,preferredEdge:.maxY)
-        }
+        // Clamp the complete titled frame to the screen, even for
+        // a toolbar with wrapped controls or a hidden canvas.
+        let screen=toolbar?.screen ?? selectedScreen ?? NSScreen.main
+        if let screen=screen {
+            let visible=screen.visibleFrame.insetBy(dx:8,dy:8)
+            let anchor=penButton.flatMap { button -> CGRect? in
+                guard let window=button.window,window.isVisible else { return nil }
+                return window.convertToScreen(button.convert(button.bounds,to:nil))
+            }
+            let desiredX=(anchor?.midX ?? visible.midX)-panel.frame.width/2
+            let desiredY=(toolbar?.isVisible == true ? toolbar?.frame.minY ?? visible.maxY : visible.maxY)-panel.frame.height-8
+            let x=max(visible.minX,min(desiredX,visible.maxX-panel.frame.width))
+            let y=max(visible.minY,min(desiredY,visible.maxY-panel.frame.height))
+            panel.setFrameOrigin(CGPoint(x:x,y:y))
+        } else { panel.center() }
+        NSApp.activate(ignoringOtherApps:true)
+        panel.makeKeyAndOrderFront(nil)
+        panel.orderFrontRegardless()
     }
     @objc private func closePenSettings() {
-        if penPopover.isShown { penPopover.performClose(nil) }
+        if penPanel?.isVisible==true { penPanel?.orderOut(nil) }
     }
     private func syncPenSettings() {
         guard penSliders.count==4,penValues.count==4 else { return }
@@ -601,6 +626,7 @@ final class App: NSObject, NSApplicationDelegate, NSWindowDelegate, NSPopoverDel
         } else { hideCanvas() }
     }
     func windowShouldClose(_ sender: NSWindow) -> Bool {
+        if sender === penPanel { closePenSettings(); return false }
         if sender === canvas { closeBoard(); return false }
         if sender === toolbar {
             closeSettings()
@@ -1093,7 +1119,18 @@ final class App: NSObject, NSApplicationDelegate, NSWindowDelegate, NSPopoverDel
         let pressure = NSButton(checkboxWithTitle:"Нажим",target:self,action:#selector(pressureChanged(_:)))
         pressure.controlSize = .regular; pressure.state = pressureEnabled ? .on : .off; pressureToggle = pressure
         pressure.heightAnchor.constraint(equalToConstant:ToolbarStyle.height).isActive = true
-        let pen=button("Перо","slider.horizontal.3",#selector(showPenSettings(_:)),"Настройки каллиграфии")
+        // Explicit native button with first-click handling when the
+        // floating toolbar is not the active/key window.
+        let pen=PenSettingsButton(title:"Перо",target:self,action:#selector(showPenSettings))
+        pen.bezelStyle = .rounded
+        pen.controlSize = .regular
+        pen.font = .systemFont(ofSize:11,weight:.medium)
+        pen.image=NSImage(systemSymbolName:"slider.horizontal.3",accessibilityDescription:"Настройки каллиграфии")
+        pen.imagePosition = .imageLeading
+        pen.toolTip="Настройки каллиграфии"
+        pen.widthAnchor.constraint(greaterThanOrEqualToConstant:68).isActive=true
+        pen.heightAnchor.constraint(equalToConstant:ToolbarStyle.height).isActive=true
+        pen.setContentCompressionResistancePriority(.required,for:.horizontal)
         penButton=pen
         let toolGroup = group("",[tools,undoButton,redoButton,pressure,pen])
         let parameters = [
@@ -1628,6 +1665,40 @@ final class App: NSObject, NSApplicationDelegate, NSWindowDelegate, NSPopoverDel
         if recording { Task { await stopRecording(); NSApp.terminate(nil) } }
         else { NSApp.terminate(nil) }
     }
+    // Exercise the real toolbar control and its target/action without
+    // synthesizing protected global mouse events on CI.
+    static func runPenUITest() throws {
+        guard let screen=NSScreen.main else {
+            print("Pen UI test skipped: no attached screen.")
+            return
+        }
+        let app=App()
+        app.mode.addItems(withTitles:["Холст","Область экрана","Весь монитор"])
+        app.mode.selectItem(at:2)
+        app.currentTool = .cursor
+        app.createToolbar(screen:screen)
+        defer { app.closePenSettings(); app.toolbar?.orderOut(nil) }
+        guard let button=app.penButton,button.isEnabled,button.window === app.toolbar else {
+            throw CaptureFailure.message("Pen UI regression: button unavailable")
+        }
+        app.toolbar?.contentView?.layoutSubtreeIfNeeded()
+        guard button.bounds.width>0,button.bounds.height>0,button.acceptsFirstMouse(for:nil) else {
+            throw CaptureFailure.message("Pen UI regression: invalid button layout")
+        }
+        button.performClick(nil)
+        guard app.penPanel?.isVisible==true,app.penSliders.count==4 else {
+            throw CaptureFailure.message("Pen UI regression: button did not open settings")
+        }
+        button.performClick(nil)
+        guard app.penPanel?.isVisible==false else {
+            throw CaptureFailure.message("Pen UI regression: button did not close settings")
+        }
+        app.showPenSettings()
+        guard app.penPanel?.isVisible==true else {
+            throw CaptureFailure.message("Pen UI regression: direct menu action failed")
+        }
+        print("Pen UI target/action and panel visibility tests passed.")
+    }
     func applicationShouldTerminate(_ sender: NSApplication) -> NSApplication.TerminateReply {
         if busy && recording { return .terminateCancel }
         if let panel = savePanel { panel.cancel(nil) }
@@ -1649,6 +1720,12 @@ struct Vihvater {
             return
         }
         let app = NSApplication.shared
+        if CommandLine.arguments.contains("--test-pen-ui") {
+            app.setActivationPolicy(.accessory)
+            do { try App.runPenUITest() }
+            catch { fputs(error.localizedDescription+"\n",stderr); exit(1) }
+            return
+        }
         let delegate = App()
         app.delegate = delegate
         app.run()
