@@ -1,4 +1,4 @@
-# Vihvater 0.2.3 — development preview
+# Vihvater 0.2.4 — development preview
 
 Нативная запись экрана macOS 13+ (Intel / Apple Silicon), без внешних библиотек.
 

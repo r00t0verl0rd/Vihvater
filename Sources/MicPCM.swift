@@ -1,5 +1,5 @@
 import Foundation
-import AVFoundation
+@preconcurrency import AVFoundation
 import CoreMedia
 import AudioToolbox
 
@@ -73,20 +73,25 @@ enum MicPCM {
     }
 }
 
-final class MicPreview: NSObject, AVCaptureAudioDataOutputSampleBufferDelegate {
+// Session state is confined to sessionQueue; meter accumulation to callbackQueue.
+final class MicPreview: NSObject, AVCaptureAudioDataOutputSampleBufferDelegate, @unchecked Sendable {
     static let sessionQueue = DispatchQueue(label: "local.vihvater.microphone")
     private let callbackQueue = DispatchQueue(label: "local.vihvater.mic-preview")
-    private let onPeak: (Double) -> Void
+    private let onPeak: @Sendable (Double) -> Void
     private var session: AVCaptureSession?
     private var lastUpdate: TimeInterval = 0
     private var peak: Float = 0
-    init(onPeak: @escaping (Double)->Void) { self.onPeak = onPeak; super.init() }
+    init(onPeak: @escaping @Sendable (Double)->Void) { self.onPeak = onPeak; super.init() }
     func start(device: AVCaptureDevice) async throws {
+        let deviceID = device.uniqueID
         try await withCheckedThrowingContinuation { (c: CheckedContinuation<Void, Error>) in
             Self.sessionQueue.async {
                 do {
                     let s = AVCaptureSession()
-                    let input = try AVCaptureDeviceInput(device: device)
+                    guard let selected = AVCaptureDevice(uniqueID: deviceID) else {
+                        throw CaptureFailure.message("Микрофон отключён.")
+                    }
+                    let input = try AVCaptureDeviceInput(device: selected)
                     let output = AVCaptureAudioDataOutput()
                     guard s.canAddInput(input), s.canAddOutput(output) else {
                         throw CaptureFailure.message("Микрофон недоступен.")

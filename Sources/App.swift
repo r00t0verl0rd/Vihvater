@@ -170,7 +170,19 @@ final class App: NSObject, NSApplicationDelegate, NSWindowDelegate, NSPopoverDel
         for screen in screens { monitor.addItem(withTitle: screen.localizedName) }
         if let i = screens.firstIndex(where: { String(displayID($0)) == selected }) { monitor.selectItem(at: i) }
         let micID = defaults.string(forKey: "mic")
-        microphones = AVCaptureDevice.devices(for: .audio)
+        let types: [AVCaptureDevice.DeviceType]
+        if #available(macOS 14.0, *) {
+            types = [.microphone, .external]
+        } else {
+            types = [.builtInMicrophone, .externalUnknown]
+        }
+        microphones = AVCaptureDevice.DiscoverySession(deviceTypes: types, mediaType: .audio,
+                                                        position: .unspecified).devices
+        // Keep the system default available even if a driver reports an unusual type.
+        if let device = AVCaptureDevice.default(for: .audio),
+           !microphones.contains(where: { $0.uniqueID == device.uniqueID }) {
+            microphones.insert(device, at: 0)
+        }
         microphone.removeAllItems(); microphone.addItem(withTitle: "Без микрофона")
         for device in microphones { microphone.addItem(withTitle: device.localizedName) }
         if let i = microphones.firstIndex(where: { $0.uniqueID == micID }) { microphone.selectItem(at: i+1) }
@@ -204,7 +216,7 @@ final class App: NSObject, NSApplicationDelegate, NSWindowDelegate, NSPopoverDel
         previewRequested = true; micGeneration += 1
         let generation = micGeneration
         micCheck.title = "Стоп"
-        Task {
+        Task { [self] in
             let allowed = await AVCaptureDevice.requestAccess(for:.audio)
             guard previewRequested,generation == micGeneration else { return }
             guard allowed else {
@@ -655,8 +667,7 @@ final class App: NSObject, NSApplicationDelegate, NSWindowDelegate, NSPopoverDel
             config.showsCursor = mode.indexOfSelectedItem != 0
             let deviceIndex = microphone.indexOfSelectedItem-1
             let device = microphones.indices.contains(deviceIndex) ? microphones[deviceIndex] : nil
-            let r = Recorder()
-            r.onFailure = { [weak self] _ in Task { @MainActor in if self?.recording == true { await self?.stopRecording() } } }
+            let r = Recorder(onFailure: { [weak self] _ in Task { @MainActor in if self?.recording == true { await self?.stopRecording() } } })
             try await r.start(filter:filter,configuration:config,bitrate:[800000,2000000,4000000,8000000][bitrate.indexOfSelectedItem],fps:frameRate,microphone:device,gainDB:micGain.doubleValue,url:url)
             recorder = r; recording = true; started = Date()
             regionBorderView?.recording = true

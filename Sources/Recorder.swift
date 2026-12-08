@@ -1,5 +1,5 @@
 import AppKit
-import AVFoundation
+@preconcurrency import AVFoundation
 import ScreenCaptureKit
 import CoreMedia
 import CoreVideo
@@ -13,7 +13,7 @@ enum CaptureFailure: LocalizedError {
 
 // The stream and microphone callbacks share one serial queue. Only that queue
 // mutates the writer; no polling loop or frame copying in the capture path.
-final class Recorder: NSObject, SCStreamOutput, SCStreamDelegate, AVCaptureAudioDataOutputSampleBufferDelegate {
+final class Recorder: NSObject, SCStreamOutput, SCStreamDelegate, AVCaptureAudioDataOutputSampleBufferDelegate, @unchecked Sendable {
     private let queue = DispatchQueue(label: "local.vihvater.media", qos: .userInitiated)
     private let sessionQueue = MicPreview.sessionQueue
     private var stream: SCStream?
@@ -27,7 +27,13 @@ final class Recorder: NSObject, SCStreamOutput, SCStreamDelegate, AVCaptureAudio
     private var stopping = false
     private var failureSent = false
     private var failure: Error?
-    var onFailure: ((Error) -> Void)?
+    // Immutable callback; mutable media state belongs to queue. Session start/stop
+    // is serialized separately on sessionQueue. One start/stop lifecycle per instance.
+    private let onFailure: @Sendable (Error) -> Void
+    init(onFailure: @escaping @Sendable (Error) -> Void) {
+        self.onFailure = onFailure
+        super.init()
+    }
     private var target: URL?
     private var gain: Float = 1
 
@@ -108,7 +114,7 @@ final class Recorder: NSObject, SCStreamOutput, SCStreamDelegate, AVCaptureAudio
         guard !failureSent else { return }
         failureSent = true
         failure = error
-        DispatchQueue.main.async { [weak self] in self?.onFailure?(error) }
+        DispatchQueue.main.async { [weak self] in self?.onFailure(error) }
     }
 
     func stream(_ stream: SCStream, didStopWithError error: Error) {
@@ -183,6 +189,10 @@ final class Recorder: NSObject, SCStreamOutput, SCStreamDelegate, AVCaptureAudio
                     c.resume(throwing: CaptureFailure.message("Не получено ни одного кадра."))
                     return
                 }
+                guard w.status == .writing else {
+                    c.resume(throwing: w.error ?? self.failure ?? CaptureFailure.message("Запись прервана."))
+                    return
+                }
                 // A static screen may not produce frames continuously. Extend the
                 // final image to the stop timestamp using the same IOSurface.
                 if let frame = self.lastFrame, let last = self.lastVideoPTS,
@@ -198,11 +208,16 @@ final class Recorder: NSObject, SCStreamOutput, SCStreamDelegate, AVCaptureAudio
                        let copy = copy { _ = v.append(copy) }
                 }
                 self.lastFrame = nil
+                guard w.status == .writing else {
+                    c.resume(throwing: w.error ?? self.failure ?? CaptureFailure.message("Запись прервана."))
+                    return
+                }
+                let failure = self.failure
                 self.video?.markAsFinished()
                 self.audio?.markAsFinished()
                 w.finishWriting {
                     if w.status == .completed {
-                        if let failure = self.failure { c.resume(throwing: failure) }
+                        if let failure = failure { c.resume(throwing: failure) }
                         else { c.resume() }
                     } else { c.resume(throwing: w.error ?? CaptureFailure.message("Не удалось завершить MP4.")) }
                 }
