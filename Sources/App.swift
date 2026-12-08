@@ -720,11 +720,12 @@ final class App: NSObject, NSApplicationDelegate, NSWindowDelegate, NSPopoverDel
         guard isBoard,!recording,!busy,savePanel == nil,dialogDepth == 0 else { return }
         if resizeMode { finishResize(); return }
         let menu = NSMenu(title:"Размер холста")
-        for (index,title) in ["16:9","4:3","1:1","Свободный размер…"].enumerated() {
-            if index == 3 { menu.addItem(.separator()) }
+        let sizes: [(String,Int)] = [("Свободный размер…",4),("16:9",1),("4:3",2),("1:1",3)]
+        for (title,tag) in sizes {
+            if tag == 1 { menu.addItem(.separator()) }
             let item = NSMenuItem(title:title,action:#selector(sizeChanged(_:)),keyEquivalent:"")
             item.target = self
-            item.tag = index+1
+            item.tag = tag
             menu.addItem(item)
         }
         menu.popUp(positioning:nil,at:CGPoint(x:0,y:0),in:sender)
