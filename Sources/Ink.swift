@@ -37,6 +37,7 @@ final class InkView: NSView {
     private var active:MetalInkStroke?
     private var cleared:(strokes:[MetalInkStroke],undone:[MetalInkStroke])?
     var onHistoryChange:(()->Void)?
+    var onPointerDown:(()->Void)?
     var canRestoreClear:Bool { cleared != nil }
     var canClearDrawing:Bool { active == nil && (canRestoreClear || !strokes.isEmpty) }
     var paper:NSColor?=NSColor(srgbRed:0.11,green:0.11,blue:0.12,alpha:1) {
@@ -412,6 +413,7 @@ final class InkView: NSView {
     }
 
     override func mouseDown(with event:NSEvent) {
+        onPointerDown?()
         if (editingGeometry || (allowWindowDrag && event.modifierFlags.contains(.option))),
            let window=window,let screen=window.screen {
             optionGeometry=allowWindowDrag && event.modifierFlags.contains(.option)

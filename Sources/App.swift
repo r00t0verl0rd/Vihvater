@@ -196,7 +196,9 @@ final class App: NSObject, NSApplicationDelegate, NSWindowDelegate, NSPopoverDel
         calligraphy.sensitivity=savedSetting("penSensitivity",1,0,1)
         calligraphy.minimumWidth=savedSetting("penMinimumWidth",0.025,0,0.5)
         calligraphy.taper=savedSetting("penTaper",0.76,0,1)
-        penPopover.behavior = .transient
+        // Explicit lifetime: a focus change from a nonactivating toolbar
+        // must not dismiss the menu during the opening click.
+        penPopover.behavior = .applicationDefined
         micGain.doubleValue = max(0,min(18,defaults.double(forKey: "micGainDB")))
         micGain.target = self; micGain.action = #selector(micGainChanged(_:))
         micGain.isContinuous = true
@@ -284,7 +286,7 @@ final class App: NSObject, NSApplicationDelegate, NSWindowDelegate, NSPopoverDel
             return false
         }
         guard event.type == .keyDown, !busy, savePanel == nil, dialogDepth == 0,
-              !settingsPopover.isShown,
+              !settingsPopover.isShown,!penPopover.isShown,
               selector == nil, currentTool != .cursor,
               let w = event.window ?? NSApp.keyWindow,
               w === canvas || w === toolbar,
@@ -424,8 +426,8 @@ final class App: NSObject, NSApplicationDelegate, NSWindowDelegate, NSPopoverDel
         if settingsPopover.isShown { settingsPopover.performClose(nil) }
         if penPopover.isShown { penPopover.performClose(nil) }
     }
-    @objc func showPenSettings() {
-        guard currentTool == .inkBrush,!busy,dialogDepth==0,savePanel==nil,let anchor=penButton else { return }
+    @objc func showPenSettings(_ sender:NSButton) {
+        guard !busy,dialogDepth==0,savePanel==nil,sender.window === toolbar else { return }
         if penPopover.isShown { penPopover.performClose(nil); return }
         closeSettings()
         if penPopover.contentViewController==nil {
@@ -462,7 +464,16 @@ final class App: NSObject, NSApplicationDelegate, NSWindowDelegate, NSPopoverDel
             }
             let reset=NSButton(title:"По умолчанию",target:self,action:#selector(resetPenSettings))
             reset.bezelStyle = .rounded
-            stack.addArrangedSubview(reset)
+            let done=NSButton(title:"Готово",target:self,action:#selector(closePenSettings))
+            done.bezelStyle = .rounded
+            done.keyEquivalent="\r"
+            let space=NSView()
+            space.setContentHuggingPriority(.defaultLow,for:.horizontal)
+            let actions=NSStackView(views:[reset,space,done])
+            actions.orientation = .horizontal
+            actions.alignment = .centerY
+            actions.widthAnchor.constraint(equalToConstant:246).isActive=true
+            stack.addArrangedSubview(actions)
             let controller=NSViewController()
             let content=NSView(frame:.zero)
             content.addSubview(stack)
@@ -475,9 +486,19 @@ final class App: NSObject, NSApplicationDelegate, NSWindowDelegate, NSPopoverDel
             penPopover.contentSize=CGSize(width:278,height:ceil(stack.fittingSize.height)+28)
         }
         syncPenSettings()
-        toolbar?.makeKeyAndOrderFront(nil)
         if !NSApp.isActive { NSApp.activate(ignoringOtherApps:true) }
-        penPopover.show(relativeTo:anchor.bounds,of:anchor,preferredEdge:.maxY)
+        toolbar?.makeKeyAndOrderFront(nil)
+        // Let activation and the originating mouse-up finish before
+        // asking AppKit to attach the popover to the actual sender.
+        DispatchQueue.main.async { [weak self,weak sender] in
+            guard let self=self,let sender=sender,sender.window === self.toolbar,
+                  self.toolbar?.isVisible==true,!self.busy,self.dialogDepth==0,
+                  self.savePanel==nil,!self.settingsPopover.isShown,!self.penPopover.isShown else { return }
+            self.penPopover.show(relativeTo:sender.bounds,of:sender,preferredEdge:.maxY)
+        }
+    }
+    @objc private func closePenSettings() {
+        if penPopover.isShown { penPopover.performClose(nil) }
     }
     private func syncPenSettings() {
         guard penSliders.count==4,penValues.count==4 else { return }
@@ -692,6 +713,7 @@ final class App: NSObject, NSApplicationDelegate, NSWindowDelegate, NSPopoverDel
         view.eraserOpacity = eraserSettings.opacity
         view.eraserSoftness = eraserSettings.effect
         view.onHistoryChange = { [weak self] in self?.syncClearButton() }
+        view.onPointerDown = { [weak self] in self?.closePenSettings() }
         p.contentView = view
         p.onKeyboardEvent = { [weak self] event in self?.handleDrawingKeyboard(event) ?? false }
         ink = view; canvas = p
@@ -910,6 +932,7 @@ final class App: NSObject, NSApplicationDelegate, NSWindowDelegate, NSPopoverDel
     }
 
     func createToolbar(screen: NSScreen) {
+        closePenSettings()
         // Measure the actual groups before choosing the layout; no stretching
         // a pop-up to fill unused space or squeezing/truncating labels.
         let available = max(300,screen.visibleFrame.width-20)
@@ -1070,7 +1093,7 @@ final class App: NSObject, NSApplicationDelegate, NSWindowDelegate, NSPopoverDel
         let pressure = NSButton(checkboxWithTitle:"Нажим",target:self,action:#selector(pressureChanged(_:)))
         pressure.controlSize = .regular; pressure.state = pressureEnabled ? .on : .off; pressureToggle = pressure
         pressure.heightAnchor.constraint(equalToConstant:ToolbarStyle.height).isActive = true
-        let pen=button("Перо","slider.horizontal.3",#selector(showPenSettings),"Настройки каллиграфии")
+        let pen=button("Перо","slider.horizontal.3",#selector(showPenSettings(_:)),"Настройки каллиграфии")
         penButton=pen
         let toolGroup = group("",[tools,undoButton,redoButton,pressure,pen])
         let parameters = [
@@ -1230,14 +1253,14 @@ final class App: NSObject, NSApplicationDelegate, NSWindowDelegate, NSPopoverDel
         effectTitle?.stringValue = erasing ? "Мягкость" : "Свечение"
         glowSlider?.toolTip = erasing ? "Мягкость края ластика" : "Интенсивность свечения чернил"
         pressureToggle?.isEnabled = currentTool == .inkBrush
-        penButton?.isEnabled = currentTool == .inkBrush
-        if currentTool != .inkBrush && penPopover.isShown { penPopover.performClose(nil) }
+        penButton?.isEnabled = !busy && savePanel == nil && dialogDepth == 0
         bendSlider?.isEnabled = currentTool == .inkBrush
         bendSlider?.doubleValue = Double(brushBend)*100
         bendLabel?.stringValue = String(format:"%.0f%%",Double(brushBend)*100)
         bendLabel?.textColor = currentTool == .inkBrush ? .labelColor : .secondaryLabelColor
     }
     private func chooseTool(_ tool: DrawingTool) {
+        closePenSettings()
         if resizeMode { finishResize() }
         currentTool = tool
         ink?.configureTool(tool,diameter:thickness)
@@ -1358,6 +1381,7 @@ final class App: NSObject, NSApplicationDelegate, NSWindowDelegate, NSPopoverDel
         let ignoresMouseEvents: Bool
     }
     private func lowerDrawingWindows() -> [DialogWindow] {
+        closePenSettings()
         dialogDepth += 1
         ink?.updateModifiers([])
         let windows: [NSWindow?] = [canvas,toolbar,regionBorder,selector]
@@ -1434,6 +1458,8 @@ final class App: NSObject, NSApplicationDelegate, NSWindowDelegate, NSPopoverDel
     }
     func setBusy(_ value: Bool) {
         busy = value
+        if value { closePenSettings() }
+        penButton?.isEnabled = !value
         for c in [mode,monitor,microphone,resolution,fps,container,codec] { c.isEnabled = !value && !recording }
         syncVideoSettings()
         stopItem.isEnabled = !value
