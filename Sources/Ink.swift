@@ -311,6 +311,11 @@ final class InkView: NSView {
     private var strokes: [Stroke] = []
     private var undone: [Stroke] = []
     private var active: Stroke?
+    // Keep only the most recent clear, until another stroke begins.
+    private var cleared: (strokes:[Stroke],undone:[Stroke])?
+    var onHistoryChange: (() -> Void)?
+    var canRestoreClear: Bool { cleared != nil }
+    var canClearDrawing: Bool { active == nil && (canRestoreClear || !strokes.isEmpty) }
     override var isFlipped: Bool { true }
     override var acceptsFirstResponder: Bool { true }
     override func acceptsFirstMouse(for event: NSEvent?) -> Bool { true }
@@ -492,6 +497,7 @@ final class InkView: NSView {
             return
         }
         guard tool != .cursor else { return }
+        cleared = nil
         window?.makeKey()
         window?.makeFirstResponder(self)
         pointerEvent(event)
@@ -505,6 +511,7 @@ final class InkView: NSView {
         stroke.raw = p; stroke.timestamp = event.timestamp
         stroke.samples.append(Sample(point:p,radius:radius(stroke)))
         active = stroke
+        onHistoryChange?()
         rebuildTail(stroke)
     }
     private func append(_ event: NSEvent,to stroke: Stroke,finishing: Bool) {
@@ -584,10 +591,37 @@ final class InkView: NSView {
         }
         stroke.samples.removeAll(keepingCapacity:false)
         strokes.append(stroke); active = nil; undone.removeAll()
+        onHistoryChange?()
     }
-    func undoStroke() { if let s = strokes.popLast() { undone.append(s); invalidate(s.bounds) } }
-    func redoStroke() { if let s = undone.popLast() { strokes.append(s); invalidate(s.bounds) } }
-    func clear() { strokes.removeAll(); undone.removeAll(); active = nil; needsDisplay = true }
+    func undoStroke() {
+        guard active == nil else { return }
+        if canRestoreClear { clear(); return }
+        if let s = strokes.popLast() {
+            undone.append(s); invalidate(s.bounds); onHistoryChange?()
+        }
+    }
+    func redoStroke() {
+        guard active == nil else { return }
+        if let s = undone.popLast() {
+            strokes.append(s); invalidate(s.bounds); onHistoryChange?()
+        }
+    }
+    func clear() {
+        guard active == nil else { return }
+        if let previous = cleared {
+            strokes = previous.strokes
+            undone = previous.undone
+            cleared = nil
+        } else {
+            guard !strokes.isEmpty else { return }
+            // Arrays share their existing stroke references; no image copy.
+            cleared = (strokes:strokes,undone:undone)
+            strokes.removeAll()
+            undone.removeAll()
+        }
+        needsDisplay = true
+        onHistoryChange?()
+    }
 }
 
 // Shared visual metrics for the native toolbar and its color controls.

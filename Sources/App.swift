@@ -519,6 +519,7 @@ final class App: NSObject, NSApplicationDelegate, NSWindowDelegate, NSPopoverDel
         }
         view.pressureEnabled = pressureEnabled
         view.glowIntensity = glowIntensity
+        view.onHistoryChange = { [weak self] in self?.syncClearButton() }
         view.tool = board ? .inkBrush : .cursor; currentTool = view.tool
         p.contentView = view
         p.onKeyboardEvent = { [weak self] event in self?.handleDrawingKeyboard(event) ?? false }
@@ -634,9 +635,23 @@ final class App: NSObject, NSApplicationDelegate, NSWindowDelegate, NSPopoverDel
         defaults.set([Double(paperPosition.hue),Double(paperPosition.saturation),Double(paperPosition.brightness)],forKey:"paperHSV")
         syncColorControls()
     }
+    private func syncClearButton() {
+        let restore = ink?.canRestoreClear == true
+        let title = restore ? "Вернуть" : "Очистить"
+        let tip = restore ? "Вернуть весь очищенный рисунок" : "Очистить холст / слой рисунка"
+        if let button = clearCanvasButton {
+            if button.title != title {
+                button.title = title
+                button.image = NSImage(systemSymbolName:restore ? "arrow.uturn.backward" : "trash",accessibilityDescription:tip)
+                button.imagePosition = .imageLeading
+                button.toolTip = tip
+            }
+            button.isEnabled = canvas?.isVisible == true && !busy && ink?.canClearDrawing == true
+        }
+    }
     private func syncCanvasControls() {
         let visible = canvas?.isVisible == true
-        clearCanvasButton?.isEnabled = visible && !busy
+        syncClearButton()
         closeCanvasButton?.isEnabled = visible && !busy
         openButton?.isEnabled = !busy && (!recording || (isBoard && visible))
         if isBoard {
@@ -805,6 +820,7 @@ final class App: NSObject, NSApplicationDelegate, NSWindowDelegate, NSPopoverDel
         let undoButton = button("","arrow.uturn.backward",#selector(undo),"Отмена (⌘Z)")
         let redoButton = button("","arrow.uturn.forward",#selector(redo),"Повтор")
         let clearButton = button("Очистить","trash",#selector(clear),"Очистить холст / слой рисунка")
+        clearButton.widthAnchor.constraint(greaterThanOrEqualToConstant:94).isActive = true
         let config = button("","gearshape",#selector(showSettings),"Настройки записи"); settingsButton = config
         let record = RecordToolbarButton(title:recording ? "Стоп" : "Запись",target:self,action:#selector(toggleRecord))
         record.isBordered = false
