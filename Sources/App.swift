@@ -814,7 +814,7 @@ final class App: NSObject, NSApplicationDelegate, NSWindowDelegate, NSPopoverDel
             g.wantsLayer = true
             g.layer?.cornerRadius = 9
             g.layer?.backgroundColor = NSColor.labelColor.withAlphaComponent(0.045).cgColor
-            g.layer?.borderColor = NSColor.separatorColor.withAlphaComponent(0.35).cgColor
+            g.layer?.borderColor = NSColor.separatorColor.withAlphaComponent(0.24).cgColor
             g.layer?.borderWidth = 0.5
             g.setContentHuggingPriority(.required,for:.horizontal)
             g.setContentCompressionResistancePriority(.required,for:.horizontal)
@@ -847,13 +847,13 @@ final class App: NSObject, NSApplicationDelegate, NSWindowDelegate, NSPopoverDel
         }
         tools.selectedSegment = currentTool.rawValue; toolControl = tools
         let strip = HueStrip(frame:.zero); hueStrip = strip
-        strip.widthAnchor.constraint(equalToConstant:78).isActive = true
+        strip.widthAnchor.constraint(equalToConstant:72).isActive = true
         strip.heightAnchor.constraint(equalToConstant:ToolbarStyle.height).isActive = true
         strip.toolTip = "Оттенок"; strip.onColor = { [weak self,weak strip] _ in
             if let hue = strip?.hue { self?.selectHue(hue) }
         }
         let field = InkColorField(frame:.zero); colorField = field
-        field.widthAnchor.constraint(equalToConstant:72).isActive = true
+        field.widthAnchor.constraint(equalToConstant:66).isActive = true
         field.heightAnchor.constraint(equalToConstant:ToolbarStyle.height).isActive = true
         field.toolTip = "Насыщенность / яркость"
         field.onChange = { [weak self] sat,val in
@@ -904,13 +904,13 @@ final class App: NSObject, NSApplicationDelegate, NSWindowDelegate, NSPopoverDel
             clearButton.image = nil
             clearButton.imagePosition = .noImage
         }
-        clearButton.widthAnchor.constraint(greaterThanOrEqualToConstant:isBoard ? 78 : 94).isActive = true
+        clearButton.widthAnchor.constraint(greaterThanOrEqualToConstant:isBoard ? 72 : 94).isActive = true
         let config = button("Настройки","gearshape",#selector(showSettings),"Настройки записи"); settingsButton = config
         let record = RecordToolbarButton(title:recording ? "Стоп" : "Запись",target:self,action:#selector(toggleRecord))
         record.isBordered = false
         record.toolTip = "Начать или остановить запись (⌘R)"
         record.heightAnchor.constraint(equalToConstant:ToolbarStyle.height).isActive = true
-        let rightWidth: CGFloat = 126
+        let rightWidth: CGFloat = 112
         record.widthAnchor.constraint(equalToConstant:rightWidth).isActive = true
         config.widthAnchor.constraint(equalToConstant:rightWidth).isActive = true
         recordButton = record
@@ -939,7 +939,7 @@ final class App: NSObject, NSApplicationDelegate, NSWindowDelegate, NSPopoverDel
         var boardControls:[NSView] = []
         if !isFullScreenMode {
             let open = button(isBoard ? "Открыть" : "Выбрать",isBoard ? "rectangle" : "viewfinder",#selector(toggleCanvas),isBoard ? "Открыть холст" : "Выбрать область экрана")
-            open.widthAnchor.constraint(equalToConstant:90).isActive = true
+            open.widthAnchor.constraint(equalToConstant:84).isActive = true
             openButton = open
             if !isBoard { boardControls.append(open) }
         }
@@ -956,7 +956,7 @@ final class App: NSObject, NSApplicationDelegate, NSWindowDelegate, NSPopoverDel
             resizeButton = resize
             resize.image = nil
             resize.imagePosition = .noImage
-            resize.widthAnchor.constraint(equalToConstant:76).isActive = true
+            resize.widthAnchor.constraint(equalToConstant:68).isActive = true
             boardControls += [well,resize,clearButton]
             if let open = openButton { boardControls.append(open) }
         } else if isFullScreenMode {
@@ -974,11 +974,12 @@ final class App: NSObject, NSApplicationDelegate, NSWindowDelegate, NSPopoverDel
         // very wide monitors. Narrow displays wrap only the left column.
         let topGroups: [NSView] = [toolGroup,palette,canvasControls]
         let gap = ToolbarStyle.gap
-        let outer: CGFloat = 8
+        let outer: CGFloat = 7
         let leftBudget = max(140,available-rightWidth-gap-2*outer)
         let topWidths = topGroups.map { ceil($0.fittingSize.width) }
         let fullTop = topWidths.reduce(0,+)+gap*2
-        let minFour = sliderWidth*4+gap*3+14
+        let parameterGap: CGFloat = 12
+        let minFour = sliderWidth*4+parameterGap*3+14
         let leftWidth = ceil(max(topWidths.max() ?? 0,min(leftBudget,max(fullTop,minFour))))
         var lines:[NSStackView] = []
         var pending:[NSView] = []
@@ -999,11 +1000,14 @@ final class App: NSObject, NSApplicationDelegate, NSWindowDelegate, NSPopoverDel
             line.distribution = .equalSpacing
             lines.append(line)
         }
-        let columns = leftWidth >= minFour ? 4 : (leftWidth >= sliderWidth*2+gap+14 ? 2 : 1)
-        let compactWidth = max(sliderWidth,min(144,floor((leftWidth-14-gap*CGFloat(columns-1))/CGFloat(columns))))
+        let columns = leftWidth >= minFour ? 4 : (leftWidth >= sliderWidth*2+parameterGap+14 ? 2 : 1)
+        // Equal cells, exact shared edges and a constant 12-point gutter.
+        // Do not cap the track and distribute the remaining space as holes.
+        let compactWidth = max(sliderWidth,floor((leftWidth-14-parameterGap*CGFloat(columns-1))/CGFloat(columns)))
         for constraint in sliderWidths { constraint.constant = compactWidth }
         for start in stride(from:0,to:parameters.count,by:columns) {
             let line = group("",Array(parameters[start..<min(start+columns,parameters.count)]))
+            line.spacing = parameterGap
             line.distribution = .equalSpacing
             lines.append(line)
         }
@@ -1014,7 +1018,7 @@ final class App: NSObject, NSApplicationDelegate, NSWindowDelegate, NSPopoverDel
         let leftHeight = ceil(left.fittingSize.height)
         let viewportWidth = min(leftBudget,leftWidth)
         let scrolling = leftWidth > viewportWidth
-        let panelHeight = max(leftHeight+(scrolling ? 14 : 0),ToolbarStyle.height*2+5)
+        let panelHeight = max(leftHeight+(scrolling ? 14 : 0),ToolbarStyle.height*2+11)
         let leftView: NSView
         if scrolling {
             // Keep recording actions visible even when the display is
@@ -1037,6 +1041,7 @@ final class App: NSObject, NSApplicationDelegate, NSWindowDelegate, NSPopoverDel
         actionSpace.setContentHuggingPriority(.defaultLow,for:.vertical)
         let actions = NSStackView(views:[config,actionSpace,record])
         actions.orientation = .vertical; actions.alignment = .centerX; actions.spacing = 3
+        actions.edgeInsets = NSEdgeInsets(top:3,left:0,bottom:3,right:0)
         actions.widthAnchor.constraint(equalToConstant:rightWidth).isActive = true
         actions.heightAnchor.constraint(equalToConstant:panelHeight).isActive = true
         let stack = row([leftView,actions])

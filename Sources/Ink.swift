@@ -532,16 +532,18 @@ final class InkView: NSView {
             discardInkCache()
         }
         if cachedInkContext == nil {
-            // Cover the monitor so moving/resizing the board does not rebuild
-            // the cache. Limit the backing allocation to 32 MiB; retain vectors
-            // as the source of truth for history and oversized surfaces.
+            // Allocate for the canvas, not for unused desktop pixels.
+            // Keep the native backing scale (normally 2x on Retina).
+            // Preserve offscreen vector history when the board is shrunk.
+            // Round allocations in blocks to avoid reallocating on every
+            // small resize; fall back to direct vectors above the budget.
             let screen = window?.screen?.frame.size ?? bounds.size
-            let logicalWidth = ceil(max(bounds.width,screen.width))
-            let logicalHeight = ceil(max(bounds.height,screen.height))
-            guard logicalWidth > 0,logicalHeight > 0 else { return nil }
-            let scale = min(backing,sqrt(CGFloat(8_380_000)/(logicalWidth*logicalHeight)))
-            guard scale >= 1 else { return nil }
+            let logicalWidth = ceil(max(bounds.width,min(screen.width,ceil(bounds.width/128)*128)))
+            let logicalHeight = ceil(max(bounds.height,min(screen.height,ceil(bounds.height/128)*128)))
+            guard logicalWidth > 0,logicalHeight > 0,backing > 0 else { return nil }
+            let scale = backing
             let w = Int(ceil(logicalWidth*scale)), h = Int(ceil(logicalHeight*scale))
+            guard w > 0,h > 0,w <= (64*1024*1024/4)/h else { return nil }
             guard let bitmap = CGContext(data:nil,width:w,height:h,bitsPerComponent:8,bytesPerRow:0,
                 space:CGColorSpace(name:CGColorSpace.sRGB) ?? CGColorSpaceCreateDeviceRGB(),
                 bitmapInfo:CGImageAlphaInfo.premultipliedLast.rawValue) else { return nil }
@@ -550,6 +552,8 @@ final class InkView: NSView {
             cachedInkExtent = CGSize(width:CGFloat(w)/scale,height:CGFloat(h)/scale)
             bitmap.translateBy(x:0,y:CGFloat(h))
             bitmap.scaleBy(x:scale,y:-scale)
+            bitmap.setAllowsAntialiasing(true)
+            bitmap.setShouldAntialias(true)
         }
         guard let bitmap = cachedInkContext else { return nil }
         if cachedInkCount < strokes.count {
@@ -564,6 +568,8 @@ final class InkView: NSView {
         ctx.saveGState()
         ctx.translateBy(x:0,y:cachedInkExtent.height)
         ctx.scaleBy(x:1,y:-1)
+        // The image and destination have matching pixel grids.
+        ctx.interpolationQuality = .none
         ctx.draw(image,in:CGRect(origin:.zero,size:cachedInkExtent))
         ctx.restoreGState()
     }
@@ -613,11 +619,11 @@ final class InkView: NSView {
     // Compute the full falloff in a padded bitmap, not in the clipped
     // transparency layer of an AppKit dirty rect. Limit work to the visible
     // clip plus a halo margin and cap the temporary allocation.
-    private func effectImage(_ stroke: Stroke,clip: CGRect) -> (CGImage,CGRect)? {
+    private func effectImage(_ stroke: Stroke,clip: CGRect,backingScale:CGFloat) -> (CGImage,CGRect)? {
         let padding = stroke.glowPadding
         let rect = stroke.bounds.intersection(clip.insetBy(dx:-padding,dy:-padding)).integral
         guard !rect.isNull,!rect.isEmpty,rect.width.isFinite,rect.height.isFinite else { return nil }
-        let scale = min(CGFloat(1),sqrt(CGFloat(3_140_000)/(rect.width*rect.height)))
+        let scale = min(backingScale,sqrt(CGFloat(3_140_000)/(rect.width*rect.height)))
         guard scale > 0 else { return nil }
         let w = max(1,Int(ceil(rect.width*scale)))
         let h = max(1,Int(ceil(rect.height*scale)))
@@ -627,6 +633,8 @@ final class InkView: NSView {
         bitmap.translateBy(x:0,y:CGFloat(h))
         bitmap.scaleBy(x:scale,y:-scale)
         bitmap.translateBy(x:-rect.minX,y:-rect.minY)
+        bitmap.setAllowsAntialiasing(true)
+        bitmap.setShouldAntialias(true)
         let erasing = stroke.tool == .eraser
         let opaque = erasing ? NSColor.black : stroke.color.withAlphaComponent(1)
         bitmap.setFillColor(opaque.cgColor)
@@ -650,7 +658,8 @@ final class InkView: NSView {
         ctx.saveGState()
         defer { ctx.restoreGState() }
         let erasing = stroke.tool == .eraser
-        if stroke.glow > 0,let (image,rect) = effectImage(stroke,clip:ctx.boundingBoxOfClipPath) {
+        let pixelScale = max(1,abs(ctx.convertToDeviceSpace(CGSize(width:1,height:0)).width))
+        if stroke.glow > 0,let (image,rect) = effectImage(stroke,clip:ctx.boundingBoxOfClipPath,backingScale:pixelScale) {
             // Composite the mask and core once at the requested opacity.
             // Keep the vector core sharp at Retina resolution.
             ctx.setBlendMode(erasing ? .destinationOut : .normal)
@@ -659,6 +668,7 @@ final class InkView: NSView {
             ctx.saveGState()
             ctx.translateBy(x:rect.minX,y:rect.maxY)
             ctx.scaleBy(x:1,y:-1)
+            ctx.interpolationQuality = .high
             ctx.draw(image,in:CGRect(origin:.zero,size:rect.size))
             ctx.restoreGState()
             ctx.setFillColor((erasing ? NSColor.black : stroke.color.withAlphaComponent(1)).cgColor)
@@ -742,7 +752,11 @@ final class InkView: NSView {
         // The old engine used samples up to 18 points apart, causing visible
         // facets. Use fine spatial tessellation, finer still as curvature grows.
         let curve = max(0,length-d)
-        let steps = max(1,min(512,Int(ceil(max(length/2.5,sqrt(curve)*6,abs(b.radius-a.radius)/0.25)))))
+        // Thin, tilted nibs need finer sampling in bends. Straight
+        // segments keep the existing inexpensive tangent ribbon.
+        let nibWidth = min(a.radius,b.radius)*stroke.nibRatio*2
+        let spacing = curve > 0.01 ? max(0.65,min(2.5,nibWidth*0.65)) : 2.5
+        let steps = max(1,min(512,Int(ceil(max(length/spacing,sqrt(curve)*8,abs(b.radius-a.radius)/0.2)))))
         var last = a.point, lastR = a.radius
         for j in 1...steps {
             let t = CGFloat(j)/CGFloat(steps), u = 1-t
