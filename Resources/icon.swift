@@ -1,66 +1,61 @@
 import AppKit
 
-// Full-bleed, resolution-independent Dock icon. The status item uses the
-// same canvas/ink/record motif in simplified monochrome form.
+// Soft, light macOS artwork, rendered at 1024 px and downsampled by build.sh.
+// Keep the full-size tile, with a simple ink gesture and capture accent.
 let size = 1024
 func rgb(_ r: CGFloat,_ g: CGFloat,_ b: CGFloat,_ a: CGFloat = 1) -> NSColor {
     NSColor(srgbRed:r,green:g,blue:b,alpha:a)
 }
 let image = NSImage(size:NSSize(width:size,height:size),flipped:false) { rect in
-    let body = NSBezierPath(roundedRect:rect.insetBy(dx:18,dy:18),xRadius:222,yRadius:222)
+    let body = NSBezierPath(roundedRect:rect.insetBy(dx:18,dy:18),xRadius:226,yRadius:226)
     NSGraphicsContext.saveGraphicsState()
     body.addClip()
-    NSGradient(starting:rgb(0.19,0.22,0.29),ending:rgb(0.045,0.052,0.075))?.draw(in:body,angle:-62)
+    NSGradient(starting:rgb(0.995,0.995,1),ending:rgb(0.855,0.895,0.985))?.draw(in:body,angle:-62)
 
-    // Soft light catching the edges of a dark graphite canvas.
-    NSGradient(starting:rgb(0.33,0.46,0.65,0.26),ending:rgb(0.12,0.16,0.23,0))?
-        .draw(fromCenter:CGPoint(x:195,y:895),radius:0,toCenter:CGPoint(x:195,y:895),radius:850,
+    // Diffuse pastel light, rather than a dark frame or neon outline.
+    NSGradient(starting:rgb(0.78,0.72,1,0.30),ending:rgb(0.78,0.72,1,0))?
+        .draw(fromCenter:CGPoint(x:840,y:240),radius:0,toCenter:CGPoint(x:840,y:240),radius:650,
               options:[.drawsAfterEndingLocation])
-    let inset = NSBezierPath(roundedRect:rect.insetBy(dx:34,dy:34),xRadius:204,yRadius:204)
-    rgb(1,1,1,0.13).setStroke(); inset.lineWidth = 3; inset.stroke()
+    let rim = NSBezierPath(roundedRect:rect.insetBy(dx:23,dy:23),xRadius:221,yRadius:221)
+    rgb(1,1,1,0.84).setStroke(); rim.lineWidth = 6; rim.stroke()
 
-    // Screen outline has generous optical weight and an open REC corner.
-    let screen = NSBezierPath()
-    screen.move(to:CGPoint(x:700,y:800))
-    screen.line(to:CGPoint(x:220,y:800))
-    screen.curve(to:CGPoint(x:124,y:704),controlPoint1:CGPoint(x:167,y:800),controlPoint2:CGPoint(x:124,y:757))
-    screen.line(to:CGPoint(x:124,y:313))
-    screen.curve(to:CGPoint(x:220,y:217),controlPoint1:CGPoint(x:124,y:260),controlPoint2:CGPoint(x:167,y:217))
-    screen.line(to:CGPoint(x:804,y:217))
-    screen.curve(to:CGPoint(x:900,y:313),controlPoint1:CGPoint(x:857,y:217),controlPoint2:CGPoint(x:900,y:260))
-    screen.line(to:CGPoint(x:900,y:640))
-    screen.lineWidth = 25; screen.lineCapStyle = .round; screen.lineJoinStyle = .round
-    rgb(0.87,0.92,1,0.9).setStroke(); screen.stroke()
+    // Two rounded capture corners suggest a screen without a heavy border.
+    let corners = NSBezierPath()
+    corners.move(to:CGPoint(x:156,y:610))
+    corners.line(to:CGPoint(x:156,y:723))
+    corners.curve(to:CGPoint(x:231,y:798),controlPoint1:CGPoint(x:156,y:765),controlPoint2:CGPoint(x:189,y:798))
+    corners.line(to:CGPoint(x:369,y:798))
+    corners.move(to:CGPoint(x:868,y:414))
+    corners.line(to:CGPoint(x:868,y:301))
+    corners.curve(to:CGPoint(x:793,y:226),controlPoint1:CGPoint(x:868,y:259),controlPoint2:CGPoint(x:835,y:226))
+    corners.line(to:CGPoint(x:655,y:226))
+    corners.lineWidth = 32; corners.lineCapStyle = .round; corners.lineJoinStyle = .round
+    rgb(0.48,0.54,0.74,0.59).setStroke(); corners.stroke()
 
-    // Large, pressure-shaped ink flourish: tapered points, thick shoulders,
-    // a cool cyan-to-violet gradient, no text or tiny decorative details.
+    // One recognizable calligraphic gesture, generously sized for Finder.
     let ink = NSBezierPath()
-    ink.move(to:CGPoint(x:199,y:344))
-    ink.curve(to:CGPoint(x:402,y:704),controlPoint1:CGPoint(x:261,y:428),controlPoint2:CGPoint(x:321,y:756))
-    ink.curve(to:CGPoint(x:536,y:437),controlPoint1:CGPoint(x:482,y:654),controlPoint2:CGPoint(x:451,y:440))
-    ink.curve(to:CGPoint(x:818,y:733),controlPoint1:CGPoint(x:613,y:432),controlPoint2:CGPoint(x:731,y:674))
-    ink.curve(to:CGPoint(x:562,y:349),controlPoint1:CGPoint(x:764,y:567),controlPoint2:CGPoint(x:663,y:342))
-    ink.curve(to:CGPoint(x:383,y:587),controlPoint1:CGPoint(x:446,y:355),controlPoint2:CGPoint(x:441,y:597))
-    ink.curve(to:CGPoint(x:199,y:344),controlPoint1:CGPoint(x:338,y:581),controlPoint2:CGPoint(x:267,y:415))
+    ink.move(to:CGPoint(x:180,y:351))
+    ink.curve(to:CGPoint(x:390,y:727),controlPoint1:CGPoint(x:250,y:438),controlPoint2:CGPoint(x:306,y:768))
+    ink.curve(to:CGPoint(x:535,y:438),controlPoint1:CGPoint(x:495,y:676),controlPoint2:CGPoint(x:437,y:441))
+    ink.curve(to:CGPoint(x:835,y:728),controlPoint1:CGPoint(x:623,y:431),controlPoint2:CGPoint(x:750,y:680))
+    ink.curve(to:CGPoint(x:560,y:324),controlPoint1:CGPoint(x:779,y:555),controlPoint2:CGPoint(x:674,y:321))
+    ink.curve(to:CGPoint(x:377,y:590),controlPoint1:CGPoint(x:433,y:328),controlPoint2:CGPoint(x:443,y:609))
+    ink.curve(to:CGPoint(x:180,y:351),controlPoint1:CGPoint(x:327,y:576),controlPoint2:CGPoint(x:248,y:423))
     ink.close()
     NSGraphicsContext.saveGraphicsState()
-    let glow = NSShadow()
-    glow.shadowColor = rgb(0.21,0.63,1,0.38)
-    glow.shadowBlurRadius = 45
-    glow.shadowOffset = .zero
-    glow.set()
-    rgb(0.25,0.72,1).setFill(); ink.fill()
+    let shadow = NSShadow()
+    shadow.shadowColor = rgb(0.33,0.36,0.73,0.18)
+    shadow.shadowBlurRadius = 28
+    shadow.shadowOffset = CGSize(width:0,height:-13)
+    shadow.set()
+    rgb(0.37,0.51,0.90).setFill(); ink.fill()
     NSGraphicsContext.restoreGraphicsState()
-    NSGradient(colors:[rgb(0.25,0.96,1),rgb(0.28,0.59,1),rgb(0.72,0.39,1)])?
-        .draw(in:ink,angle:18)
+    NSGradient(colors:[rgb(0.28,0.72,0.88),rgb(0.36,0.49,0.89),rgb(0.62,0.39,0.85)])?
+        .draw(in:ink,angle:20)
 
-    // Distinct recording accent, readable at Dock and Finder sizes.
-    let outerDot = NSBezierPath(ovalIn:CGRect(x:765,y:707,width:144,height:144))
-    rgb(1,0.24,0.31,0.17).setFill(); outerDot.fill()
-    let dot = NSBezierPath(ovalIn:CGRect(x:787,y:729,width:100,height:100))
-    NSGradient(starting:rgb(1,0.49,0.40),ending:rgb(0.98,0.14,0.28))?.draw(in:dot,angle:-90)
-    rgb(1,0.77,0.7,0.65).setStroke(); dot.lineWidth = 3; dot.stroke()
-
+    // Small coral recording accent on the airy canvas.
+    let dot = NSBezierPath(ovalIn:CGRect(x:771,y:765,width:92,height:92))
+    NSGradient(starting:rgb(1,0.56,0.53),ending:rgb(0.94,0.30,0.43))?.draw(in:dot,angle:-90)
     NSGraphicsContext.restoreGraphicsState()
     return true
 }
