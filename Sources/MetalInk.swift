@@ -20,7 +20,6 @@ final class MetalInkStroke {
     let effect: CGFloat
     let pressureAllowed: Bool
     var segments:[MetalInkSegment] = []
-    var bounds = CGRect.null
     var raw = CGPoint.zero
     var point = CGPoint.zero
     var lastRadius: CGFloat = 0
@@ -28,21 +27,31 @@ final class MetalInkStroke {
     var usesPressure = false
     var timestamp: TimeInterval = 0
     var speed: CGFloat = 0
-    var nearSigma: CGFloat {
-        guard effect > 0 else { return 0 }
-        let power = pow(effect,0.9)
-        return tool == .eraser ? min(48,width*0.5*power) : min(32,width*(0.35+0.55*power))
+    let power: CGFloat
+    let nearSigma: CGFloat
+    let farSigma: CGFloat
+    var padding: CGFloat { max(nearSigma,farSigma)*(tool == .eraser ? 4 : 3.5) }
+    private(set) var affectedBounds=CGRect.null
+    private func localPadding(radius:CGFloat) -> CGFloat {
+        guard effect>0 else { return 0 }
+        if tool == .eraser { return padding }
+        let fraction=max(0,min(1,2*radius/width))
+        let near=max(min(nearSigma,0.8),nearSigma*fraction)
+        let far=max(min(farSigma,1.4),farSigma*fraction)
+        return 3.5*max(near,far)
     }
-    var farSigma: CGFloat {
-        tool == .inkBrush && effect > 0 ? min(72,width*(0.45+2.1*pow(effect,0.9))) : 0
-    }
-    var padding: CGFloat { max(nearSigma,farSigma)*4 }
-    var affectedBounds: CGRect { bounds.insetBy(dx:-padding-2,dy:-padding-2) }
     init(color:NSColor,tool:DrawingTool,width:CGFloat,bend:CGFloat,effect:CGFloat,pressureAllowed:Bool) {
         self.color = MetalInkRenderer.rgba(color)
         self.tool = tool; self.width = width
         self.ratio = tool == .eraser ? 1 : 1-0.78*max(0,min(1,bend))
-        self.effect = max(0,min(1,effect))
+        let amount=max(0,min(1,effect))
+        self.effect=amount
+        let strength=pow(amount,0.9)
+        self.power=strength
+        // Compact bright rim, restrained outer halo. These are maximum
+        // sigmas; the shader further scales them by the local nib width.
+        self.nearSigma=amount==0 ? 0 : (tool == .eraser ? min(48,width*0.5*strength) : min(12,width*(0.12+0.14*strength)))
+        self.farSigma=tool == .inkBrush && amount>0 ? min(28,width*(0.25+0.38*strength)) : 0
         self.pressureAllowed = pressureAllowed
     }
     func add(from p:CGPoint,radius r:CGFloat,to q:CGPoint,radius s:CGFloat) {
@@ -50,7 +59,9 @@ final class MetalInkStroke {
         let margin=max(r,s)
         let rect=CGRect(x:min(p.x,q.x)-margin,y:min(p.y,q.y)-margin,
                         width:abs(p.x-q.x)+2*margin,height:abs(p.y-q.y)+2*margin)
-        bounds=bounds.union(rect)
+        // Keep undo copies and commit scissor as small as the actual stroke.
+        let pad=localPadding(radius:margin)+2
+        affectedBounds=affectedBounds.union(rect.insetBy(dx:-pad,dy:-pad))
     }
 }
 
@@ -196,7 +207,7 @@ final class MetalInkRenderer {
         let fresh=maskStroke !== stroke
         if fresh { maskStroke=stroke; maskCount=0 }
         guard fresh || maskCount<stroke.segments.count else { return }
-        let power=Float(pow(stroke.effect,0.9))
+        let power=Float(stroke.power)
         let erase=stroke.tool == .eraser
         let stride=MemoryLayout<MetalInkSegment>.stride
         func stamp(_ target:MTLTexture,scale factor:CGFloat,isHalo:Bool) {
@@ -204,7 +215,8 @@ final class MetalInkRenderer {
             encoder.setRenderPipelineState(isHalo ? gpu.haloStamp : gpu.coreStamp)
             var u=StampUniforms(surface:SIMD4(Float(target.width),Float(target.height),Float(factor),0),
                 effect:SIMD4(Float(stroke.ratio),Float(stroke.nearSigma),Float(stroke.farSigma),isHalo ? Float(stroke.padding) : 0),
-                strength:SIMD4(erase ? power : power*0.70,erase ? 0 : power*0.42,0,0))
+                strength:SIMD4(erase ? power : power*0.54,erase ? 0 : power*0.28,
+                               Float(stroke.width),erase ? 1:0))
             encoder.setVertexBytes(&u,length:MemoryLayout<StampUniforms>.stride,index:1)
             encoder.setFragmentBytes(&u,length:MemoryLayout<StampUniforms>.stride,index:1)
             stroke.segments.withUnsafeBufferPointer { buffer in

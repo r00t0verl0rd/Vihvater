@@ -17,7 +17,17 @@ vertex StampVertex ink_stamp_vertex(uint vertexID [[vertex_id]],
     const float2 corners[6] = {float2(0,0),float2(1,0),float2(0,1),
                                float2(0,1),float2(1,0),float2(1,1)};
     Segment s = segments[instanceID];
-    float margin = max(s.a.z,s.b.z)+u.effect.w+2.0/u.surface.z;
+    float radius=max(s.a.z,s.b.z);
+    float padding=u.effect.w;
+    // Brush glow follows the actual pressure-scaled radius. The eraser
+    // retains its independent softness and full nominal support.
+    if (padding>0.0 && u.strength.w<0.5) {
+        float fraction=clamp(2.0*radius/u.strength.z,0.0,1.0);
+        float nearSigma=max(min(u.effect.y,0.8),u.effect.y*fraction);
+        float farSigma=max(min(u.effect.z,1.4),u.effect.z*fraction);
+        padding=3.5*max(nearSigma,farSigma);
+    }
+    float margin=radius+padding+2.0/u.surface.z;
     float2 lo = min(s.a.xy,s.b.xy)-margin;
     float2 hi = max(s.a.xy,s.b.xy)+margin;
     float2 pixel = mix(lo,hi,corners[vertexID])*u.surface.z;
@@ -37,7 +47,9 @@ static float falloff(float distance,float sigma,float strength) {
     // Smoothly reach zero at the finite support radius.
     return exp(-0.5*x*x)*(1.0-smoothstep(3.0,4.0,x))*strength;
 }
-static float nibDistance(StampVertex in,constant StampUniforms &u) {
+// Signed edge distance and the local half-width in the edge-normal
+// direction. The latter accounts for both pressure and a tilted nib.
+static float2 nibGeometry(StampVertex in,constant StampUniforms &u) {
     float ratio=u.effect.x;
     float2 p=in.position.xy/u.surface.z;
     float2 pa=nibMetric(p-in.a.xy,ratio);
@@ -59,18 +71,37 @@ static float nibDistance(StampVertex in,constant StampUniforms &u) {
     float radial=length(delta);
     float2 normal=radial>0.0001?delta/radial:float2(1,0);
     float gradient=length(float2(normal.x,normal.y/ratio));
-    return (radial-mix(in.a.z,in.b.z,t))/max(1.0,gradient);
+    float radius=mix(in.a.z,in.b.z,t);
+    float g=max(1.0,gradient);
+    return float2((radial-radius)/g,radius/g);
 }
 fragment float4 ink_core_fragment(StampVertex in [[stage_in]],
                                   constant StampUniforms &u [[buffer(1)]]) {
     float aa=0.5/u.surface.z;
-    return float4(1.0-smoothstep(-aa,aa,nibDistance(in,u)),0,0,0);
+    return float4(1.0-smoothstep(-aa,aa,nibGeometry(in,u).x),0,0,0);
 }
 fragment float4 ink_halo_fragment(StampVertex in [[stage_in]],
                                   constant StampUniforms &u [[buffer(1)]]) {
-    float distance=nibDistance(in,u);
-    return float4(falloff(distance,u.effect.y,u.strength.x),
-                  falloff(distance,u.effect.z,u.strength.y),0,0);
+    float2 geometry=nibGeometry(in,u);
+    float distance=geometry.x;
+    if (u.strength.w>0.5) {
+        // Eraser softness is deliberately unchanged.
+        return float4(falloff(distance,u.effect.y,u.strength.x),0,0,0);
+    }
+    float radius=geometry.y;
+    float fraction=clamp(2.0*radius/u.strength.z,0.0,1.0);
+    float nearSigma=max(min(u.effect.y,0.8),u.effect.y*fraction);
+    float farSigma=max(min(u.effect.z,1.4),u.effect.z*fraction);
+    // Approximate the energy of a blurred finite-width strip rather
+    // than emitting a full-brightness Gaussian at every edge. Thin pen
+    // tips cannot produce the same halo as a fully pressed broad nib.
+    float nearEnergy=radius/(radius+nearSigma*0.7);
+    float farEnergy=radius/(radius+farSigma);
+    float xn=max(0.0,distance)/nearSigma;
+    float xf=max(0.0,distance)/farSigma;
+    float near=exp(-0.5*xn*xn)*(1.0-smoothstep(2.5,3.5,xn))*u.strength.x*nearEnergy;
+    float far=exp(-0.5*xf*xf)*(1.0-smoothstep(2.5,3.5,xf))*u.strength.y*farEnergy;
+    return float4(near,far,0,0);
 }
 struct FullVertex { float4 position [[position]]; };
 vertex FullVertex ink_full_vertex(uint vid [[vertex_id]]) {
