@@ -15,7 +15,7 @@ enum CaptureFailure: LocalizedError {
 // mutates the writer; no polling loop or frame copying in the capture path.
 final class Recorder: NSObject, SCStreamOutput, SCStreamDelegate, AVCaptureAudioDataOutputSampleBufferDelegate {
     private let queue = DispatchQueue(label: "local.vihvater.media", qos: .userInitiated)
-    private let sessionQueue = DispatchQueue(label: "local.vihvater.microphone")
+    private let sessionQueue = MicPreview.sessionQueue
     private var stream: SCStream?
     private var mic: AVCaptureSession?
     private var writer: AVAssetWriter?
@@ -29,9 +29,10 @@ final class Recorder: NSObject, SCStreamOutput, SCStreamDelegate, AVCaptureAudio
     private var failure: Error?
     var onFailure: ((Error) -> Void)?
     private var target: URL?
+    private var gain: Float = 1
 
     func start(filter: SCContentFilter, configuration: SCStreamConfiguration,
-               bitrate: Int, fps: Int, microphone: AVCaptureDevice?, url: URL) async throws {
+               bitrate: Int, fps: Int, microphone: AVCaptureDevice?, gainDB: Double, url: URL) async throws {
         let w = try AVAssetWriter(outputURL: url, fileType: .mp4)
         w.shouldOptimizeForNetworkUse = true
         let settings: [String: Any] = [
@@ -69,6 +70,7 @@ final class Recorder: NSObject, SCStreamOutput, SCStreamDelegate, AVCaptureAudio
             }
             s.addInput(input)
             s.addOutput(output)
+            if gainDB > 0 { output.audioSettings = MicPCM.settings }
             output.setSampleBufferDelegate(self, queue: queue)
             let ai = AVAssetWriterInput(mediaType: .audio, outputSettings: [
                 AVFormatIDKey: kAudioFormatMPEG4AAC,
@@ -86,6 +88,7 @@ final class Recorder: NSObject, SCStreamOutput, SCStreamDelegate, AVCaptureAudio
         guard w.startWriting() else { throw w.error ?? CaptureFailure.message("Ошибка создания MP4.") }
         queue.sync {
             writer = w; video = v; audio = a; stream = sc; mic = session; target = url
+            gain = Float(pow(10, max(0, min(18, gainDB)) / 20))
         }
         do {
             try await sc.startCapture()
@@ -148,7 +151,13 @@ final class Recorder: NSObject, SCStreamOutput, SCStreamDelegate, AVCaptureAudio
               a.isReadyForMoreMediaData else { return }
         let pts = CMSampleBufferGetPresentationTimeStamp(sampleBuffer)
         guard pts.isNumeric, CMTimeCompare(pts, start) >= 0 else { return }
-        if !a.append(sampleBuffer), w.status == .failed {
+        let audioSample: CMSampleBuffer
+        if gain == 1 { audioSample = sampleBuffer }
+        else {
+            do { audioSample = try MicPCM.amplified(sampleBuffer, gain: gain) }
+            catch { report(error); return }
+        }
+        if !a.append(audioSample), w.status == .failed {
             report(w.error ?? CaptureFailure.message("Ошибка записи аудио."))
         }
     }

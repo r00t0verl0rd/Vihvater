@@ -10,6 +10,15 @@ final class App: NSObject, NSApplicationDelegate, NSWindowDelegate, NSPopoverDel
     private let settingsPopover = NSPopover()
     private var settingsButton: NSButton?
     private var openButton: NSButton?
+    private let micGain = NSSlider(value: 0,minValue: 0,maxValue: 18,target: nil,action: nil)
+    private let micGainLabel = NSTextField(labelWithString: "+0 дБ")
+    private let micMeter = NSLevelIndicator()
+    private let micCheck = NSButton(title: "Проверить",target: nil,action: nil)
+    private let micHint = NSTextField(labelWithString: "Проверка без сохранения звука")
+    private var micPreview: MicPreview?
+    private var micGeneration = 0
+    private var previewRequested = false
+    private var rawPeak: Double = 0
     let mode = NSPopUpButton(), monitor = NSPopUpButton(), microphone = NSPopUpButton()
     let resolution = NSPopUpButton(), fps = NSPopUpButton(), bitrate = NSPopUpButton()
     let start = NSButton(title: "Начать запись", target: nil, action: nil)
@@ -70,7 +79,20 @@ final class App: NSObject, NSApplicationDelegate, NSWindowDelegate, NSPopoverDel
         }
         boardInk = contrastingInk(boardPaper)
         pressureEnabled = defaults.object(forKey: "pressureEnabled") == nil || defaults.bool(forKey: "pressureEnabled")
+        micGain.doubleValue = max(0,min(18,defaults.double(forKey: "micGainDB")))
+        micGain.target = self; micGain.action = #selector(micGainChanged(_:))
+        micGain.isContinuous = true
+        micGain.toolTip = "Цифровое усиление только для записи Vihvater"
+        micGain.widthAnchor.constraint(equalToConstant: 160).isActive = true
+        micGainLabel.widthAnchor.constraint(equalToConstant: 55).isActive = true
+        micMeter.minValue = 0; micMeter.maxValue = 1
+        micMeter.warningValue = 0.9; micMeter.criticalValue = 0.99
+        micMeter.levelIndicatorStyle = .continuousCapacity
+        micMeter.widthAnchor.constraint(equalToConstant: 140).isActive = true
+        micCheck.target = self; micCheck.action = #selector(toggleMicPreview)
+        micHint.font = .systemFont(ofSize: 11)
         refreshDevices()
+        updateMicMeter()
         updatePrepareTitle()
         start.target = self; start.action = #selector(toggleRecord)
         start.bezelStyle = .rounded
@@ -78,7 +100,7 @@ final class App: NSObject, NSApplicationDelegate, NSWindowDelegate, NSPopoverDel
         prepare.target = self; prepare.action = #selector(prepareCanvas)
         let refresh = NSButton(title: "Обновить устройства", target: self, action: #selector(refreshDevices))
         let stack = NSStackView()
-        stack.orientation = .vertical; stack.alignment = .leading; stack.spacing = 12
+        stack.orientation = .vertical; stack.alignment = .leading; stack.spacing = 8
         stack.translatesAutoresizingMaskIntoConstraints = false
         let heading = NSTextField(labelWithString: "Запись экрана")
         heading.font = .systemFont(ofSize: 24, weight: .semibold)
@@ -90,6 +112,15 @@ final class App: NSObject, NSApplicationDelegate, NSWindowDelegate, NSPopoverDel
             let row = NSStackView(views: [title,control])
             row.orientation = .horizontal; row.spacing = 12
             stack.addArrangedSubview(row)
+            if control === microphone {
+                let gainTitle = NSTextField(labelWithString:"Усиление входа")
+                gainTitle.widthAnchor.constraint(equalToConstant: 145).isActive = true
+                stack.addArrangedSubview(NSStackView(views:[gainTitle,micGain,micGainLabel]))
+                let levelTitle = NSTextField(labelWithString:"Уровень микрофона")
+                levelTitle.widthAnchor.constraint(equalToConstant: 145).isActive = true
+                stack.addArrangedSubview(NSStackView(views:[levelTitle,micMeter,micCheck]))
+                stack.addArrangedSubview(micHint)
+            }
         }
         stack.addArrangedSubview(refresh)
         stack.addArrangedSubview(prepare)
@@ -105,7 +136,7 @@ final class App: NSObject, NSApplicationDelegate, NSWindowDelegate, NSPopoverDel
         let controller = NSViewController()
         controller.view = content
         settingsPopover.contentViewController = controller
-        settingsPopover.contentSize = CGSize(width: 455,height: 440)
+        settingsPopover.contentSize = CGSize(width: 455,height: 510)
         item = NSStatusBar.system.statusItem(withLength: NSStatusItem.variableLength)
         updateStatusIcon()
         let menu = NSMenu()
@@ -132,6 +163,7 @@ final class App: NSObject, NSApplicationDelegate, NSWindowDelegate, NSPopoverDel
 
     @objc func refreshDevices() {
         guard !recording && !busy else { return }
+        stopMicPreview()
         let selected = defaults.string(forKey: "display")
         screens = NSScreen.screens
         monitor.removeAllItems()
@@ -144,7 +176,58 @@ final class App: NSObject, NSApplicationDelegate, NSWindowDelegate, NSPopoverDel
         if let i = microphones.firstIndex(where: { $0.uniqueID == micID }) { microphone.selectItem(at: i+1) }
         else if micID == nil, let d = AVCaptureDevice.default(for: .audio),
                 let i = microphones.firstIndex(where: { $0.uniqueID == d.uniqueID }) { microphone.selectItem(at: i+1) }
+        updateMicControls()
     }
+    private var selectedMic: AVCaptureDevice? {
+        let i = microphone.indexOfSelectedItem - 1
+        return microphones.indices.contains(i) ? microphones[i] : nil
+    }
+    private func updateMicControls() {
+        let enabled = selectedMic != nil && !busy && !recording
+        micGain.isEnabled = enabled; micCheck.isEnabled = enabled
+    }
+    @objc func micGainChanged(_ sender: NSSlider) {
+        defaults.set(sender.doubleValue,forKey:"micGainDB"); updateMicMeter()
+    }
+    private func updateMicMeter() {
+        micGainLabel.stringValue = String(format:"+%.0f дБ",micGain.doubleValue)
+        let amplified = rawPeak * pow(10,micGain.doubleValue/20)
+        micMeter.doubleValue = min(1,amplified)
+        micHint.stringValue = previewRequested
+            ? (amplified >= 0.99 ? "Перегрузка — уменьшите усиление" : "Говорите обычным голосом")
+            : "Проверка без сохранения звука"
+        micHint.textColor = previewRequested && amplified >= 0.99 ? .systemRed : .secondaryLabelColor
+    }
+    @objc func toggleMicPreview() {
+        if previewRequested { stopMicPreview(); return }
+        guard !busy,!recording,let device = selectedMic else { return }
+        previewRequested = true; micGeneration += 1
+        let generation = micGeneration
+        micCheck.title = "Стоп"
+        Task {
+            let allowed = await AVCaptureDevice.requestAccess(for:.audio)
+            guard previewRequested,generation == micGeneration else { return }
+            guard allowed else {
+                stopMicPreview()
+                alert(CaptureFailure.message("Разрешите доступ к микрофону в настройках macOS.")); return
+            }
+            let preview = MicPreview { [weak self] peak in
+                DispatchQueue.main.async {
+                    guard let self = self,self.previewRequested,self.micGeneration == generation else { return }
+                    self.rawPeak = peak; self.updateMicMeter()
+                }
+            }
+            micPreview = preview
+            do { try await preview.start(device:device) }
+            catch { if generation == micGeneration { stopMicPreview(); alert(error) } }
+        }
+    }
+    private func stopMicPreview() {
+        micGeneration += 1; previewRequested = false
+        micPreview?.stop(); micPreview = nil
+        micCheck.title = "Проверить"; rawPeak = 0; updateMicMeter()
+    }
+    func popoverDidClose(_ notification: Notification) { stopMicPreview() }
     func displayID(_ screen: NSScreen) -> CGDirectDisplayID {
         (screen.deviceDescription[NSDeviceDescriptionKey("NSScreenNumber")] as? NSNumber)?.uint32Value ?? CGMainDisplayID()
     }
@@ -163,6 +246,7 @@ final class App: NSObject, NSApplicationDelegate, NSWindowDelegate, NSPopoverDel
         if let s = selectedScreen { defaults.set(String(displayID(s)), forKey:"display") }
         let i = microphone.indexOfSelectedItem - 1
         defaults.set(microphones.indices.contains(i) ? microphones[i].uniqueID : "", forKey:"mic")
+        if sender === microphone { stopMicPreview(); updateMicControls() }
         if sender === mode || sender === monitor {
             closeCanvas(); updatePrepareTitle()
             if let screen = selectedScreen { createToolbar(screen: screen); showSettings() }
@@ -171,7 +255,7 @@ final class App: NSObject, NSApplicationDelegate, NSWindowDelegate, NSPopoverDel
     func updatePrepareTitle() {
         prepare.title = ["Открыть холст", "Выбрать область", "Открыть инструменты"][max(0, mode.indexOfSelectedItem)]
     }
-    private func closeSettings() { settingsPopover.performClose(nil) }
+    private func closeSettings() { stopMicPreview(); if settingsPopover.isShown { settingsPopover.performClose(nil) } }
     @objc func showSettings() {
         guard !busy, !recording else { return }
         if settingsPopover.isShown { closeSettings(); return }
@@ -519,6 +603,7 @@ final class App: NSObject, NSApplicationDelegate, NSWindowDelegate, NSPopoverDel
         busy = value
         for c in [mode,monitor,microphone,resolution,fps,bitrate,prepare] as [NSControl] { c.isEnabled = !value && !recording }
         start.isEnabled = !value; stopItem.isEnabled = !value
+        updateMicControls()
         settingsButton?.isEnabled = !value && !recording
         openButton?.isEnabled = !value && !recording
         recordButton?.isEnabled = !value
@@ -572,7 +657,7 @@ final class App: NSObject, NSApplicationDelegate, NSWindowDelegate, NSPopoverDel
             let device = microphones.indices.contains(deviceIndex) ? microphones[deviceIndex] : nil
             let r = Recorder()
             r.onFailure = { [weak self] _ in Task { @MainActor in if self?.recording == true { await self?.stopRecording() } } }
-            try await r.start(filter:filter,configuration:config,bitrate:[800000,2000000,4000000,8000000][bitrate.indexOfSelectedItem],fps:frameRate,microphone:device,url:url)
+            try await r.start(filter:filter,configuration:config,bitrate:[800000,2000000,4000000,8000000][bitrate.indexOfSelectedItem],fps:frameRate,microphone:device,gainDB:micGain.doubleValue,url:url)
             recorder = r; recording = true; started = Date()
             regionBorderView?.recording = true
             start.title = "Остановить запись"; stopItem.title = start.title; recordButton?.title = "■ Стоп"

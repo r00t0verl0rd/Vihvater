@@ -8,11 +8,11 @@
 <key>CFBundleName</key><string>Vihvater</string>
 <key>CFBundleDisplayName</key><string>Vihvater</string>
 <key>CFBundlePackageType</key><string>APPL</string>
-<key>CFBundleShortVersionString</key><string>0.2.2</string>
-<key>CFBundleVersion</key><string>5</string>
+<key>CFBundleShortVersionString</key><string>0.2.3</string>
+<key>CFBundleVersion</key><string>6</string>
 <key>CFBundleIconFile</key><string>AppIcon.icns</string>
 <key>LSMinimumSystemVersion</key><string>13.0</string>
 <key>NSHighResolutionCapable</key><true/>
-<key>NSMicrophoneUsageDescription</key><string>Vihvater записывает ваш голос в видео только во время выбранной вами записи.</string>
+<key>NSMicrophoneUsageDescription</key><string>Vihvater использует микрофон для записи голоса и проверки уровня по вашему запросу.</string>
 <key>NSPrincipalClass</key><string>NSApplication</string>
 </dict></plist>
