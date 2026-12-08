@@ -65,6 +65,20 @@ fragment float4 ink_core_fragment(StampVertex in [[stage_in]],
 // taps (near offset/weight, far offset/weight). Horizontal and vertical
 // passes are limited to the changed output region and its required support.
 struct BlurUniforms { uint4 rect; float4 weights; };
+// Box-prefilter exactly four Retina mask pixels. Do this before the
+// Gaussian so paired linear taps interpolate the downsampled signal,
+// rather than accidentally skipping pixels of the full-res mask.
+kernel void ink_downsample(texture2d<float,access::read> core [[texture(0)]],
+                           texture2d<float,access::write> reduced [[texture(1)]],
+                           constant BlurUniforms &u [[buffer(0)]],
+                           uint2 tid [[thread_position_in_grid]]) {
+    if(any(tid>=u.rect.zw)) return;
+    uint2 xy=tid+u.rect.xy;
+    uint2 p=xy*2;
+    float a=core.read(p).r+core.read(p+uint2(1,0)).r+
+            core.read(p+uint2(0,1)).r+core.read(p+uint2(1,1)).r;
+    reduced.write(float4(a*0.25,0,0,0),xy);
+}
 kernel void ink_blur_horizontal(texture2d<float,access::sample> core [[texture(0)]],
                                 texture2d<float,access::write> scratch [[texture(1)]],
                                 constant BlurUniforms &u [[buffer(0)]],

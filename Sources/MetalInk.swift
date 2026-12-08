@@ -124,7 +124,7 @@ final class MetalInkStroke {
                             y:u*u*u*a.point.y+3*u*u*t*c1.y+3*u*t*t*c2.y+t*t*t*b.point.y)
             let eased = t*t*(3-2*t)
             let r = a.radius+(b.radius-a.radius)*eased
-            ribbon(path,last,p,lastR,r,ratio:stroke.nibRatio)
+            output.append(MetalInkSegment(last,lastR,p,r))
             last = p; lastR = r
         }
     }
@@ -210,6 +210,7 @@ final class MetalInkRenderer {
         let device: MTLDevice
         let queue: MTLCommandQueue
         let coreStamp: MTLRenderPipelineState
+        let downsample:MTLComputePipelineState
         let blurHorizontal:MTLComputePipelineState
         let blurVertical:MTLComputePipelineState
         let commit: MTLRenderPipelineState
@@ -253,10 +254,12 @@ final class MetalInkRenderer {
                 return try device.makeRenderPipelineState(descriptor:d)
             }
             coreStamp=try pipeline("ink_stamp_vertex","ink_core_fragment",.r8Unorm,blend:"max")
-            guard let horizontal=library.makeFunction(name:"ink_blur_horizontal"),
+            guard let reduce=library.makeFunction(name:"ink_downsample"),
+                  let horizontal=library.makeFunction(name:"ink_blur_horizontal"),
                   let vertical=library.makeFunction(name:"ink_blur_vertical") else {
                 throw CaptureFailure.message("Шейдеры размытия Metal недоступны.")
             }
+            downsample=try device.makeComputePipelineState(function:reduce)
             blurHorizontal=try device.makeComputePipelineState(function:horizontal)
             blurVertical=try device.makeComputePipelineState(function:vertical)
             commit=try pipeline("ink_full_vertex","ink_commit_fragment",.rgba8Unorm,blend:"over")
@@ -273,6 +276,7 @@ final class MetalInkRenderer {
     private var mask:MTLTexture?
     private var halo:MTLTexture?
     private var scratch:MTLTexture?
+    private var reducedMask:MTLTexture?
     private var scale:CGFloat=0
     private var rendered:[MetalInkStroke]=[]
     private var maskStroke:MetalInkStroke?
@@ -309,7 +313,7 @@ final class MetalInkRenderer {
         command.makeRenderCommandEncoder(descriptor:pass(target,clear:true))?.endEncoding()
     }
     private func ensureTextures(width:Int,height:Int,backing:CGFloat,command:MTLCommandBuffer) -> Bool {
-        if let ink=ink,stableMask != nil,mask != nil,halo != nil,scratch != nil,scale == backing,ink.width>=width,ink.height>=height { return true }
+        if let ink=ink,stableMask != nil,mask != nil,halo != nil,scratch != nil,reducedMask != nil,scale == backing,ink.width>=width,ink.height>=height { return true }
         // Block growth avoids churn during board resize. Never downsample
         // the drawable: preserve native Retina coverage.
         let sameScale=scale==backing
@@ -319,8 +323,10 @@ final class MetalInkRenderer {
               let next=texture(w,h),let nextStable=texture(w,h,format:.r8Unorm),
               let nextMask=texture(w,h,format:.r8Unorm),
               let nextHalo=texture(w/2,h/2,format:.rg16Float,compute:true),
-              let nextScratch=texture(w/2,h/2,format:.rg16Float,render:false,compute:true) else { return false }
-        ink=next; stableMask=nextStable; mask=nextMask; halo=nextHalo; scratch=nextScratch; scale=backing
+              let nextScratch=texture(w/2,h/2,format:.rg16Float,render:false,compute:true),
+              let nextReduced=texture(w/2,h/2,format:.r16Float,compute:true) else { return false }
+        ink=next; stableMask=nextStable; mask=nextMask; halo=nextHalo
+        scratch=nextScratch; reducedMask=nextReduced; scale=backing
         rendered.removeAll(keepingCapacity:true)
         patches.removeAll(); patchBytes=0
         maskStroke=nil; maskCount=0; maskRevision = -1
@@ -362,8 +368,9 @@ final class MetalInkRenderer {
         encoder.endEncoding()
     }
     private func blur(_ dirty:CGRect,stroke:MetalInkStroke,command:MTLCommandBuffer) {
-        guard stroke.effect>0,let core=mask,let halo=halo,let scratch=scratch,
+        guard stroke.effect>0,let core=mask,let halo=halo,let scratch=scratch,let reduced=reducedMask,
               let kernel=gaussian,!kernel.taps.isEmpty,
+              let changed=pixelRegion(dirty,in:reduced,factor:scale/2),
               let output=pixelRegion(dirty.insetBy(dx:-stroke.padding,dy:-stroke.padding),in:halo,factor:scale/2) else { return }
         // The intermediate horizontal pass needs the full vertical
         // convolution support around the output rectangle, not the
@@ -373,16 +380,19 @@ final class MetalInkRenderer {
         let top=max(0,output.origin.y-margin)
         let bottom=min(halo.height,output.origin.y+output.size.height+margin)
         let horizontal=MTLRegionMake2D(output.origin.x,top,output.size.width,bottom-top)
-        func run(_ pipeline:MTLComputePipelineState,_ source:MTLTexture,_ destination:MTLTexture,_ rect:MTLRegion) {
+        func run(_ pipeline:MTLComputePipelineState,_ source:MTLTexture,_ destination:MTLTexture,
+                 _ rect:MTLRegion,withTaps:Bool=true) {
             guard let encoder=command.makeComputeCommandEncoder() else { return }
             encoder.setComputePipelineState(pipeline)
             encoder.setTexture(source,index:0); encoder.setTexture(destination,index:1)
             var u=BlurUniforms(rect:SIMD4(UInt32(rect.origin.x),UInt32(rect.origin.y),
                 UInt32(rect.size.width),UInt32(rect.size.height)),weights:kernel.weights)
             encoder.setBytes(&u,length:MemoryLayout<BlurUniforms>.stride,index:0)
-            kernel.taps.withUnsafeBufferPointer { buffer in
-                if let base=buffer.baseAddress {
-                    encoder.setBytes(base,length:buffer.count*MemoryLayout<SIMD4<Float>>.stride,index:1)
+            if withTaps {
+                kernel.taps.withUnsafeBufferPointer { buffer in
+                    if let base=buffer.baseAddress {
+                        encoder.setBytes(base,length:buffer.count*MemoryLayout<SIMD4<Float>>.stride,index:1)
+                    }
                 }
             }
             let threads=MTLSize(width:8,height:8,depth:1)
@@ -390,11 +400,12 @@ final class MetalInkRenderer {
                                         threadsPerThreadgroup:threads)
             encoder.endEncoding()
         }
-        run(gpu.blurHorizontal,core,scratch,horizontal)
+        run(gpu.downsample,core,reduced,changed,withTaps:false)
+        run(gpu.blurHorizontal,reduced,scratch,horizontal)
         run(gpu.blurVertical,scratch,halo,output)
     }
     private func updateMask(_ stroke:MetalInkStroke,command:MTLCommandBuffer) {
-        guard let stableMask=stableMask,let mask=mask,let halo=halo else { return }
+        guard let stableMask=stableMask,let mask=mask,let halo=halo,let reduced=reducedMask else { return }
         let fresh=maskStroke !== stroke
         if !fresh && maskRevision==stroke.revision { return }
         if fresh {
@@ -402,7 +413,10 @@ final class MetalInkRenderer {
             // into blank corners of the new gesture's bounding box.
             clearTexture(stableMask,command)
             clearTexture(mask,command)
-            if stroke.effect>0 { clearTexture(halo,command) }
+            if stroke.effect>0 {
+                clearTexture(halo,command)
+                clearTexture(reduced,command)
+            }
             maskStroke=stroke; maskCount=0; previousTail = .null
             gaussian=stroke.effect>0 ? Gaussian(near:stroke.nearSigma,far:stroke.farSigma,scale:scale/2) : nil
         }
@@ -498,7 +512,7 @@ final class MetalInkRenderer {
         }
     }
     func invalidateGPUCache() {
-        ink=nil; stableMask=nil; mask=nil; halo=nil; scratch=nil
+        ink=nil; stableMask=nil; mask=nil; halo=nil; scratch=nil; reducedMask=nil
         rendered.removeAll(keepingCapacity:true)
         patches.removeAll(); patchBytes=0
         maskStroke=nil; maskCount=0; maskRevision = -1
