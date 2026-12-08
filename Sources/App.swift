@@ -139,7 +139,7 @@ final class App: NSObject, NSApplicationDelegate, NSWindowDelegate, NSPopoverDel
             let value = CGFloat(defaults.double(forKey:key))
             return value.isFinite ? max(lower,min(upper,value)) : fallback
         }
-        brushSettings.diameter = savedSetting("brushDiameter",savedSetting("thickness",4,1,100),1,100)
+        brushSettings.diameter = savedSetting("brushDiameter",savedSetting("thickness",4,1,50),1,50)
         brushSettings.opacity = savedSetting("brushOpacity",1,0.05,1)
         eraserSettings.diameter = savedSetting("eraserDiameter",24,1,100)
         eraserSettings.opacity = savedSetting("eraserOpacity",1,0.05,1)
@@ -906,8 +906,8 @@ final class App: NSObject, NSApplicationDelegate, NSWindowDelegate, NSPopoverDel
         paletteLabel?.widthAnchor.constraint(equalToConstant:34).isActive = true
         preview.onSelectInk = { [weak self] in self?.setPaletteTarget(paper:false) }
         let actions = row([config,record])
-        let width = slider(Double(thickness),Double(DrawingTool.minimumDiameter),Double(DrawingTool.maximumDiameter),
-                           #selector(widthChanged(_:)),"Размер 1–100 пт · [ уменьшить / ] увеличить",sliderWidth)
+        let width = slider(Double(thickness),Double(DrawingTool.minimumDiameter),Double(currentTool.maximumDiameter),
+                           #selector(widthChanged(_:)),"Размер · [ уменьшить / ] увеличить",sliderWidth)
         brushWidthSlider = width
         let widthValue = sliderValue(strokeWidthText()); brushLabel = widthValue
         widthValue.toolTip = "Размер в пунктах: максимальный диаметр чернил или диаметр ластика"
@@ -1026,7 +1026,9 @@ final class App: NSObject, NSApplicationDelegate, NSWindowDelegate, NSPopoverDel
         let drawing = currentTool != .cursor
         let erasing = currentTool == .eraser
         brushWidthSlider?.isEnabled = drawing
+        brushWidthSlider?.maxValue = Double(currentTool.maximumDiameter)
         brushWidthSlider?.doubleValue = Double(thickness)
+        brushWidthSlider?.toolTip = "Размер 1–\(Int(currentTool.maximumDiameter)) пт · [ уменьшить / ] увеличить"
         brushLabel?.stringValue = strokeWidthText()
         opacitySlider?.isEnabled = drawing && !editingPaper
         opacitySlider?.doubleValue = Double(selectedSettings.opacity)*100
@@ -1100,7 +1102,7 @@ final class App: NSObject, NSApplicationDelegate, NSWindowDelegate, NSPopoverDel
     }
     private func setBrushWidth(_ value: CGFloat) {
         guard currentTool != .cursor else { return }
-        thickness = DrawingTool.clampedDiameter(value)
+        thickness = currentTool.clampedDiameter(value)
         brushWidthSlider?.doubleValue = Double(thickness)
         ink?.configureTool(currentTool,diameter:thickness)
         defaults.set(Double(thickness),forKey:currentTool == .eraser ? "eraserDiameter" : "brushDiameter")

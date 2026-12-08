@@ -8,8 +8,8 @@
 <key>CFBundleName</key><string>Vihvater</string>
 <key>CFBundleDisplayName</key><string>Vihvater</string>
 <key>CFBundlePackageType</key><string>APPL</string>
-<key>CFBundleShortVersionString</key><string>0.3.22</string>
-<key>CFBundleVersion</key><string>32</string>
+<key>CFBundleShortVersionString</key><string>0.3.23</string>
+<key>CFBundleVersion</key><string>33</string>
 <key>CFBundleIconFile</key><string>AppIcon.icns</string>
 <key>LSMinimumSystemVersion</key><string>13.0</string>
 <key>NSHighResolutionCapable</key><true/>

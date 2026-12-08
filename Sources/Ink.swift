@@ -5,15 +5,15 @@ enum DrawingTool: Int {
     case inkBrush, eraser, cursor
 
     static let minimumDiameter: CGFloat = 1
-    static let maximumDiameter: CGFloat = 100
-    static func clampedDiameter(_ value: CGFloat) -> CGFloat {
+    var maximumDiameter: CGFloat { self == .eraser ? 100 : 50 }
+    func clampedDiameter(_ value: CGFloat) -> CGFloat {
         guard value.isFinite else { return 4 }
-        return max(minimumDiameter,min(maximumDiameter,value))
+        return max(Self.minimumDiameter,min(maximumDiameter,value))
     }
 
-    // Both tools use the actual diameter displayed by the shared slider.
+    // The displayed diameter is also the actual nominal cursor/stroke size.
     func nominalDiameter(_ thickness: CGFloat) -> CGFloat {
-        Self.clampedDiameter(thickness)
+        clampedDiameter(thickness)
     }
 }
 
@@ -45,13 +45,13 @@ final class InkView: NSView {
         // A tight luminous core plus a broader halo. Width and strength
         // are independent of the stroke's physical geometry.
         var glowPower: CGFloat { pow(max(0,min(1,glow)),0.9) }
-        var nearBlur: CGFloat { max(0.5,width*(0.35+0.55*glowPower)) }
-        var farBlur: CGFloat { max(0.5,width*(0.45+2.1*glowPower)) }
-        var eraserBlur: CGFloat { max(0.5,width*0.5*glowPower) }
+        var nearBlur: CGFloat { max(0.5,min(32,width*(0.35+0.55*glowPower))) }
+        var farBlur: CGFloat { max(0.5,min(72,width*(0.45+2.1*glowPower))) }
+        var eraserBlur: CGFloat { max(0.5,min(48,width*0.5*glowPower)) }
         var glowPadding: CGFloat {
             guard glow > 0 else { return 0 }
-            if tool == .eraser { return ceil(eraserBlur*3+4) }
-            return tool == .inkBrush ? ceil(farBlur*3+4) : 0
+            if tool == .eraser { return ceil(eraserBlur*4+8) }
+            return tool == .inkBrush ? ceil(farBlur*4+8) : 0
         }
         var bounds: CGRect {
             let b = committedBounds.union(tailBounds)
@@ -71,7 +71,7 @@ final class InkView: NSView {
     var eraserOpacity: CGFloat = 1
     var eraserSoftness: CGFloat = 0
     func configureTool(_ selected: DrawingTool,diameter: CGFloat) {
-        let size = DrawingTool.clampedDiameter(diameter)
+        let size = selected.clampedDiameter(diameter)
         guard tool != selected || thickness != size else { return }
         tool = selected
         thickness = size
@@ -359,9 +359,9 @@ final class InkView: NSView {
             let logicalWidth = ceil(max(bounds.width,screen.width))
             let logicalHeight = ceil(max(bounds.height,screen.height))
             guard logicalWidth > 0,logicalHeight > 0 else { return nil }
-            let scale = min(backing,sqrt(CGFloat(8_388_608)/(logicalWidth*logicalHeight)))
+            let scale = min(backing,sqrt(CGFloat(8_380_000)/(logicalWidth*logicalHeight)))
             guard scale >= 1 else { return nil }
-            let w = Int(floor(logicalWidth*scale)), h = Int(floor(logicalHeight*scale))
+            let w = Int(ceil(logicalWidth*scale)), h = Int(ceil(logicalHeight*scale))
             guard let bitmap = CGContext(data:nil,width:w,height:h,bitsPerComponent:8,bytesPerRow:0,
                 space:CGColorSpace(name:CGColorSpace.sRGB) ?? CGColorSpaceCreateDeviceRGB(),
                 bitmapInfo:CGImageAlphaInfo.premultipliedLast.rawValue) else { return nil }
@@ -425,48 +425,72 @@ final class InkView: NSView {
         if geometryVisible { drawGeometryHandles() }
     }
 
+    private func fillStroke(_ stroke: Stroke,in ctx: CGContext) {
+        ctx.addPath(stroke.committed); ctx.addPath(stroke.tail)
+        ctx.fillPath(using:.winding)
+    }
+
+    // Compute the full falloff in a padded bitmap, not in the clipped
+    // transparency layer of an AppKit dirty rect. Limit work to the visible
+    // clip plus a halo margin and cap the temporary allocation.
+    private func effectImage(_ stroke: Stroke,clip: CGRect) -> (CGImage,CGRect)? {
+        let padding = stroke.glowPadding
+        let rect = stroke.bounds.intersection(clip.insetBy(dx:-padding,dy:-padding)).integral
+        guard !rect.isNull,!rect.isEmpty,rect.width.isFinite,rect.height.isFinite else { return nil }
+        let scale = min(CGFloat(1),sqrt(CGFloat(3_140_000)/(rect.width*rect.height)))
+        guard scale > 0 else { return nil }
+        let w = max(1,Int(ceil(rect.width*scale)))
+        let h = max(1,Int(ceil(rect.height*scale)))
+        guard let bitmap = CGContext(data:nil,width:w,height:h,bitsPerComponent:8,bytesPerRow:0,
+              space:CGColorSpace(name:CGColorSpace.sRGB) ?? CGColorSpaceCreateDeviceRGB(),
+              bitmapInfo:CGImageAlphaInfo.premultipliedLast.rawValue) else { return nil }
+        bitmap.translateBy(x:0,y:CGFloat(h))
+        bitmap.scaleBy(x:scale,y:-scale)
+        bitmap.translateBy(x:-rect.minX,y:-rect.minY)
+        let erasing = stroke.tool == .eraser
+        let opaque = erasing ? NSColor.black : stroke.color.withAlphaComponent(1)
+        bitmap.setFillColor(opaque.cgColor)
+        let power = stroke.glowPower
+        if erasing {
+            bitmap.setShadow(offset:.zero,blur:stroke.eraserBlur*scale,
+                color:opaque.withAlphaComponent(power).cgColor)
+            fillStroke(stroke,in:bitmap)
+        } else {
+            bitmap.setShadow(offset:.zero,blur:stroke.farBlur*scale,
+                color:opaque.withAlphaComponent(min(1,power*1.25)).cgColor)
+            fillStroke(stroke,in:bitmap)
+            bitmap.setShadow(offset:.zero,blur:stroke.nearBlur*scale,
+                color:opaque.withAlphaComponent(min(1,power*1.1)).cgColor)
+            fillStroke(stroke,in:bitmap)
+        }
+        guard let image = bitmap.makeImage() else { return nil }
+        return (image,CGRect(x:rect.minX,y:rect.minY,width:CGFloat(w)/scale,height:CGFloat(h)/scale))
+    }
     private func render(_ stroke: Stroke, _ ctx: CGContext) {
         ctx.saveGState()
-        if stroke.tool == .eraser {
-            ctx.setBlendMode(.destinationOut); ctx.setFillColor(stroke.color.cgColor)
+        defer { ctx.restoreGState() }
+        let erasing = stroke.tool == .eraser
+        if stroke.glow > 0,let (image,rect) = effectImage(stroke,clip:ctx.boundingBoxOfClipPath) {
+            // Composite the mask and core once at the requested opacity.
+            // Keep the vector core sharp at Retina resolution.
+            ctx.setBlendMode(erasing ? .destinationOut : .normal)
+            ctx.setAlpha(stroke.color.alphaComponent)
+            ctx.beginTransparencyLayer(auxiliaryInfo:nil)
+            ctx.saveGState()
+            ctx.translateBy(x:rect.minX,y:rect.maxY)
+            ctx.scaleBy(x:1,y:-1)
+            ctx.draw(image,in:CGRect(origin:.zero,size:rect.size))
+            ctx.restoreGState()
+            ctx.setFillColor((erasing ? NSColor.black : stroke.color.withAlphaComponent(1)).cgColor)
+            fillStroke(stroke,in:ctx)
+            ctx.endTransparencyLayer()
         } else {
+            // Low-memory fallback retains the sharp stroke/eraser without
+            // allocating another blur surface.
+            ctx.setBlendMode(erasing ? .destinationOut : .normal)
             ctx.setFillColor(stroke.color.cgColor)
+            fillStroke(stroke,in:ctx)
         }
-        // Fill all overlapping ribbons in one nonzero-winding operation.
-        // Opacity is applied once, not once for every input sample.
-        // Glow is purely visual: keep position smoothing, pressure and
-        // taper independent of this setting. Zero skips the shadow entirely.
-        func fillStroke() {
-            ctx.addPath(stroke.committed); ctx.addPath(stroke.tail)
-            ctx.fillPath(using:.winding)
-        }
-        if stroke.tool == .eraser && stroke.glow > 0 {
-            // Erase with an alpha mask, never paint a visible glow.
-            ctx.setAlpha(stroke.color.alphaComponent)
-            ctx.beginTransparencyLayer(auxiliaryInfo:nil)
-            ctx.setFillColor(NSColor.black.cgColor)
-            ctx.setShadow(offset:.zero,blur:stroke.eraserBlur,
-                color:NSColor.black.withAlphaComponent(stroke.glowPower).cgColor)
-            fillStroke()
-            ctx.endTransparencyLayer()
-        } else if stroke.tool == .inkBrush && stroke.glow > 0 {
-            let power = stroke.glowPower
-            // Composite the two halos and opaque core as one stroke, then
-            // apply ink opacity once. Avoid dark seams or doubled core alpha.
-            ctx.setAlpha(stroke.color.alphaComponent)
-            ctx.beginTransparencyLayer(auxiliaryInfo:nil)
-            ctx.setFillColor(stroke.color.withAlphaComponent(1).cgColor)
-            ctx.setShadow(offset:.zero,blur:stroke.farBlur,
-                color:stroke.color.withAlphaComponent(min(1,power*1.25)).cgColor)
-            fillStroke()
-            ctx.setShadow(offset:.zero,blur:stroke.nearBlur,
-                color:stroke.color.withAlphaComponent(min(1,power*1.1)).cgColor)
-            fillStroke()
-            ctx.endTransparencyLayer()
-        } else {
-            fillStroke()
-        }
-        ctx.restoreGState()
     }
 
     private func tabletPressure(_ event: NSEvent) -> CGFloat? {
