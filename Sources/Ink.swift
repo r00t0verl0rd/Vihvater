@@ -362,7 +362,7 @@ final class InkView: NSView {
             onGeometryChange?()
         }
     }
-    var smoothing: CGFloat = 0.65
+    private let smoothing: CGFloat = 1
     var tool: DrawingTool = .inkBrush { didSet { refreshDrawingCursor() } }
     var paper: NSColor? = NSColor(srgbRed: 0.11, green: 0.11, blue: 0.12, alpha: 1) { didSet { needsDisplay = true } }
     private var strokes: [Stroke] = []
@@ -740,6 +740,34 @@ final class InkColorPreview: NSView {
         color.setFill(); path.fill()
         NSGraphicsContext.restoreGraphicsState()
         ToolbarStyle.border(track)
+    }
+}
+
+// Native NSButton action, keyboard and accessibility behavior, with a
+// red fill independent of the user's accent color and the bezel style.
+final class RecordToolbarButton: NSButton {
+    override func draw(_ dirtyRect: NSRect) {
+        let rect = bounds.insetBy(dx:1,dy:1)
+        let opacity: CGFloat = isEnabled ? 1 : 0.48
+        let shade = isHighlighted ? NSColor(srgbRed:0.72,green:0.07,blue:0.12,alpha:opacity) :
+            NSColor(srgbRed:0.88,green:0.12,blue:0.20,alpha:opacity)
+        shade.setFill()
+        NSBezierPath(roundedRect:rect,xRadius:10,yRadius:10).fill()
+        let textColor = NSColor.white.withAlphaComponent(isEnabled ? 1 : 0.8)
+        let attrs: [NSAttributedString.Key:Any] = [
+            .font:NSFont.systemFont(ofSize:12,weight:.semibold),.foregroundColor:textColor
+        ]
+        let text = title as NSString
+        let size = text.size(withAttributes:attrs)
+        let x = rect.midX-(size.width+18)/2
+        let icon = CGRect(x:x,y:rect.midY-5,width:10,height:10)
+        textColor.setFill()
+        if title == "Стоп" {
+            NSBezierPath(roundedRect:icon,xRadius:2,yRadius:2).fill()
+        } else {
+            NSBezierPath(ovalIn:icon).fill()
+        }
+        text.draw(at:CGPoint(x:x+18,y:rect.midY-size.height/2),withAttributes:attrs)
     }
 }
 
