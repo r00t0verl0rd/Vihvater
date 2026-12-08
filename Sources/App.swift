@@ -197,6 +197,7 @@ final class App: NSObject, NSApplicationDelegate, NSWindowDelegate, NSPopoverDel
         calligraphy.sensitivity=savedSetting("penSensitivity",1,0,1)
         calligraphy.minimumWidth=savedSetting("penMinimumWidth",0.025,0,0.5)
         calligraphy.taper=savedSetting("penTaper",0.76,0,1)
+        calligraphy.smoothing=savedSetting("penSmoothing",0.85,0,1)
         micGain.doubleValue = max(0,min(18,defaults.double(forKey: "micGainDB")))
         micGain.target = self; micGain.action = #selector(micGainChanged(_:))
         micGain.isContinuous = true
@@ -461,7 +462,8 @@ final class App: NSObject, NSApplicationDelegate, NSWindowDelegate, NSPopoverDel
                 ("Угол пера",-90,90,"Ориентация плоского наконечника. Используется при изгибе больше 0%."),
                 ("Чувствительность",0,100,"При большем значении толщина быстрее растёт от лёгкого нажима."),
                 ("Мин. толщина",0,50,"Минимальная доля толщины при лёгком нажиме."),
-                ("Сужение конца",0,100,"Насколько тонким становится конец штриха при отпускании пера.")
+                ("Сужение конца",0,100,"Насколько тонким становится конец штриха при отпускании пера."),
+                ("Сглаживание",0,100,"0% — прямая реакция на точки, 100% — максимальное сглаживание траектории. Не зависит от нажима.")
             ]
             for (index,spec) in specs.enumerated() {
                 let name=NSTextField(labelWithString:spec.0)
@@ -513,18 +515,18 @@ final class App: NSObject, NSApplicationDelegate, NSWindowDelegate, NSPopoverDel
         if penPopover.isShown { penPopover.close() }
     }
     private func syncPenSettings() {
-        guard penSliders.count==4,penValues.count==4 else { return }
-        let values=[calligraphy.angle,calligraphy.sensitivity*100,calligraphy.minimumWidth*100,calligraphy.taper*100]
+        guard penSliders.count==5,penValues.count==5 else { return }
+        let values=[calligraphy.angle,calligraphy.sensitivity*100,calligraphy.minimumWidth*100,calligraphy.taper*100,calligraphy.smoothing*100]
         for (index,value) in values.enumerated() {
             if penSliders[index].doubleValue != Double(value) { penSliders[index].doubleValue=Double(value) }
             penValues[index].stringValue=String(format:index==0 ? "%.0f°" : (index==2 ? "%.1f%%" : "%.0f%%"),Double(value))
-            penSliders[index].isEnabled = !editingPaper && (index==0 || pressureEnabled)
+            penSliders[index].isEnabled = !editingPaper && (index==0 || index==4 || pressureEnabled)
         }
     }
     private func applyPenSettings() {
         ink?.calligraphy=calligraphy
         for (key,value) in [("penAngle",calligraphy.angle),("penSensitivity",calligraphy.sensitivity),
-                            ("penMinimumWidth",calligraphy.minimumWidth),("penTaper",calligraphy.taper)] {
+                            ("penMinimumWidth",calligraphy.minimumWidth),("penTaper",calligraphy.taper),("penSmoothing",calligraphy.smoothing)] {
             if defaults.object(forKey:key)==nil || defaults.double(forKey:key) != Double(value) {
                 defaults.set(Double(value),forKey:key)
             }
@@ -539,6 +541,7 @@ final class App: NSObject, NSApplicationDelegate, NSWindowDelegate, NSPopoverDel
         case 1: calligraphy.sensitivity=max(0,min(100,value))/100
         case 2: calligraphy.minimumWidth=max(0,min(50,value))/100
         case 3: calligraphy.taper=max(0,min(100,value))/100
+        case 4: calligraphy.smoothing=max(0,min(100,value))/100
         default:return
         }
         applyPenSettings()
@@ -784,9 +787,8 @@ final class App: NSObject, NSApplicationDelegate, NSWindowDelegate, NSPopoverDel
         colorPreview?.color = paletteColor
         colorPreview?.toolTip = editingPaper ? "Текущий цвет фона" : "Текущий цвет чернил"
         paperButton?.color = boardPaper
-        paperButton?.state = editingPaper ? .on : .off
-        paperButton?.needsDisplay = true
-        syncToolSettingsControls()
+        let targetState:NSControl.StateValue=editingPaper ? .on : .off
+        if paperButton?.state != targetState { paperButton?.state=targetState }
     }
     private func setPaletteTarget(paper: Bool) {
         let next = paper && isBoard
@@ -794,6 +796,7 @@ final class App: NSObject, NSApplicationDelegate, NSWindowDelegate, NSPopoverDel
             editingPaper = next
             if next { closePenSettings() }
             syncColorControls()
+            syncToolSettingsControls()
             syncPenSettings()
         }
     }
@@ -829,7 +832,9 @@ final class App: NSObject, NSApplicationDelegate, NSWindowDelegate, NSPopoverDel
     }
     @objc func opacityChanged(_ sender: NSSlider) {
         guard !editingPaper,currentTool != .cursor else { return }
-        selectedSettings.opacity = CGFloat(max(5,min(100,sender.doubleValue))/100)
+        let next=CGFloat(max(5,min(100,sender.doubleValue))/100)
+        guard next != selectedSettings.opacity else { return }
+        selectedSettings.opacity=next
         if currentTool == .eraser {
             ink?.eraserOpacity = eraserSettings.opacity
             defaults.set(Double(eraserSettings.opacity),forKey:"eraserOpacity")
@@ -838,16 +843,19 @@ final class App: NSObject, NSApplicationDelegate, NSWindowDelegate, NSPopoverDel
             colorPreview?.color = currentColor
             defaults.set(Double(brushSettings.opacity),forKey:"brushOpacity")
         }
-        syncToolSettingsControls()
+        opacityLabel?.stringValue=String(format:"%.0f%%",Double(selectedSettings.opacity)*100)
     }
     private func setPaper(_ color: NSColor) {
         guard isBoard, let rgb = color.usingColorSpace(.sRGB) else { return }
         let opaque = rgb.withAlphaComponent(1)
         // Background edits must not silently alter the selected ink color.
-        boardPaper = opaque; ink?.paper = opaque
-        canvas?.backgroundColor = opaque
-        defaults.set([Double(rgb.redComponent), Double(rgb.greenComponent), Double(rgb.blueComponent)], forKey: "boardPaper")
-        defaults.set([Double(paperPosition.hue),Double(paperPosition.saturation),Double(paperPosition.brightness)],forKey:"paperHSV")
+        if boardPaper != opaque {
+            boardPaper=opaque; ink?.paper=opaque
+            canvas?.backgroundColor=opaque
+            defaults.set([Double(rgb.redComponent),Double(rgb.greenComponent),Double(rgb.blueComponent)],forKey:"boardPaper")
+        }
+        let hsv=[Double(paperPosition.hue),Double(paperPosition.saturation),Double(paperPosition.brightness)]
+        if defaults.array(forKey:"paperHSV") as? [Double] != hsv { defaults.set(hsv,forKey:"paperHSV") }
         syncColorControls()
     }
     private func syncClearButton() {
@@ -1251,7 +1259,7 @@ final class App: NSObject, NSApplicationDelegate, NSWindowDelegate, NSPopoverDel
         p.setFrameOrigin(CGPoint(x:screen.visibleFrame.midX-p.frame.width/2,y:screen.visibleFrame.maxY-p.frame.height-8))
         p.onKeyboardEvent = { [weak self] event in self?.handleDrawingKeyboard(event) ?? false }
         toolbar = p
-        syncCanvasControls(); syncColorControls()
+        syncCanvasControls(); syncColorControls(); syncToolSettingsControls()
         p.orderFrontRegardless()
     }
     @objc func hideOverlay() {
@@ -1290,8 +1298,8 @@ final class App: NSObject, NSApplicationDelegate, NSWindowDelegate, NSPopoverDel
         if resizeMode { finishResize() }
         currentTool = tool
         ink?.configureTool(tool,diameter:thickness)
-        setPaletteTarget(paper:false)
-        syncToolSettingsControls()
+        if editingPaper { setPaletteTarget(paper:false) }
+        else { syncToolSettingsControls() }
         if toolControl?.selectedSegment != tool.rawValue { toolControl?.selectedSegment = tool.rawValue }
         let ignore = !isBoard && tool == .cursor
         if canvas?.ignoresMouseEvents != ignore { canvas?.ignoresMouseEvents = ignore }
@@ -1329,7 +1337,9 @@ final class App: NSObject, NSApplicationDelegate, NSWindowDelegate, NSPopoverDel
     }
     @objc func glowChanged(_ sender: NSSlider) {
         guard !editingPaper,currentTool != .cursor else { return }
-        glowIntensity = CGFloat(max(0,min(100,sender.doubleValue))/100)
+        let next=CGFloat(max(0,min(100,sender.doubleValue))/100)
+        guard next != glowIntensity else { return }
+        glowIntensity=next
         if currentTool == .eraser {
             ink?.eraserSoftness = eraserSettings.effect
             defaults.set(Double(eraserSettings.effect),forKey:"eraserSoftness")
@@ -1341,7 +1351,9 @@ final class App: NSObject, NSApplicationDelegate, NSWindowDelegate, NSPopoverDel
     }
     @objc func bendChanged(_ sender: NSSlider) {
         guard !editingPaper,currentTool == .inkBrush else { return }
-        brushBend = CGFloat(max(0,min(100,sender.doubleValue))/100)
+        let next=CGFloat(max(0,min(100,sender.doubleValue))/100)
+        guard next != brushBend else { return }
+        brushBend=next
         ink?.nibBend = brushBend
         bendLabel?.stringValue = String(format:"%.0f%%",Double(brushBend)*100)
         defaults.set(Double(brushBend),forKey:"brushBend")
@@ -1363,12 +1375,13 @@ final class App: NSObject, NSApplicationDelegate, NSWindowDelegate, NSPopoverDel
     }
     private func setBrushWidth(_ value: CGFloat) {
         guard !editingPaper,currentTool != .cursor else { return }
-        thickness = currentTool.clampedDiameter(value)
+        let next=currentTool.clampedDiameter(value)
+        guard next != thickness else { return }
+        thickness=next
         brushWidthSlider?.doubleValue = Double(thickness)
         ink?.configureTool(currentTool,diameter:thickness)
         defaults.set(Double(thickness),forKey:currentTool == .eraser ? "eraserDiameter" : "brushDiameter")
         brushLabel?.stringValue = strokeWidthText()
-        ink?.updateCursorUnderPointer()
     }
     private func adjustBrushWidth(_ direction: CGFloat) {
         // Photoshop-style steps: finer at small sizes, larger at wide sizes.
@@ -1680,7 +1693,7 @@ final class App: NSObject, NSApplicationDelegate, NSWindowDelegate, NSPopoverDel
             throw CaptureFailure.message("Pen UI regression: invalid button layout")
         }
         button.performClick(nil)
-        guard app.penPopover.isShown,app.penSliders.count==4,app.penPopover.contentSize.height>100 else {
+        guard app.penPopover.isShown,app.penSliders.count==5,app.penPopover.contentSize.height>100 else {
             throw CaptureFailure.message("Pen UI regression: button did not open settings")
         }
         button.performClick(nil)
@@ -1690,6 +1703,11 @@ final class App: NSObject, NSApplicationDelegate, NSWindowDelegate, NSPopoverDel
         app.showPenSettings()
         guard app.penPopover.isShown else {
             throw CaptureFailure.message("Pen UI regression: direct menu action failed")
+        }
+        app.pressureEnabled=false
+        app.syncPenSettings()
+        guard app.penSliders[4].isEnabled,!app.penSliders[1].isEnabled else {
+            throw CaptureFailure.message("Pen UI regression: smoothing must be independent of pressure")
         }
         print("Pen UI target/action and popover visibility tests passed.")
         // Check the actual board-mode controls, not just a Boolean model.

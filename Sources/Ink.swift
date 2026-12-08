@@ -63,6 +63,7 @@ final class InkView: NSView {
     required init?(coder:NSCoder) { return nil }
     override func layout() { super.layout(); requestRender() }
     override func setFrameSize(_ newSize:NSSize) {
+        guard frame.size != newSize else { return }
         super.setFrameSize(newSize)
         requestRender()
     }
@@ -95,6 +96,9 @@ final class InkView: NSView {
             CATransaction.commit()
         }
         renderPending=false
+        // All input samples are retained, but intermediate mesh rebuilds
+        // that could never be presented are coalesced into this frame.
+        if let stroke=active,stroke.curvePending { stroke.rebuildTail() }
         let submitted=renderer.draw(layer:metalLayer,backing:backing,
             strokes:cleared?.strokes ?? strokes,active:active,hiddenHistory:cleared != nil,
             paper:paper,geometry:geometryVisible) { [weak self] success,gpuMS in
@@ -441,7 +445,7 @@ final class InkView: NSView {
             stroke.add(from:point,radius:stroke.lastRadius,to:point,radius:stroke.lastRadius)
         } else {
             stroke.samples.append(MetalInkSample(point:point,radius:stroke.lastRadius))
-            stroke.rebuildTail()
+            stroke.curvePending=true
         }
         active=stroke
         onHistoryChange?(); requestRender()
@@ -453,35 +457,41 @@ final class InkView: NSView {
             guard distance(previous,raw) >= (finishing ? 0.001 : 0.15) else { return }
             stroke.add(from:previous,radius:stroke.width/2,to:raw,radius:stroke.width/2)
             stroke.point=raw; stroke.raw=raw
-            requestRender()
+            if !finishing { requestRender() }
             return
         }
         let previous = stroke.samples[stroke.samples.count-1].point
         let dt = max(1.0/240,min(0.05,event.timestamp-stroke.timestamp))
-        let instantSpeed = min(6000,distance(stroke.raw,raw)/CGFloat(dt))
-        let speedWeight = CGFloat(1-exp(-dt/0.028))
-        stroke.speed += (instantSpeed-stroke.speed)*speedWeight
+        if stroke.pressureAllowed {
+            let instantSpeed = min(6000,distance(stroke.raw,raw)/CGFloat(dt))
+            let speedWeight = CGFloat(1-exp(-dt/0.028))
+            stroke.speed += (instantSpeed-stroke.speed)*speedWeight
+        }
+        var changed=false
         if stroke.pressureAllowed,!finishing,let p = tabletPressure(event) {
             if !stroke.usesPressure {
                 stroke.usesPressure = true; stroke.pressure = p
                 // Some drivers report tablet pressure only on the first drag.
                 if stroke.committedCount == 0 {
-                    for i in stroke.samples.indices { stroke.samples[i].radius = radius(stroke) }
+                    let initialRadius=radius(stroke)
+                    for i in stroke.samples.indices { stroke.samples[i].radius=initialRadius }
+                    changed=true
                 }
             } else {
                 let weight = CGFloat(1-exp(-dt/0.018))
                 stroke.pressure += (p-stroke.pressure)*weight
             }
         }
-        // Original full smoothing/trail parameters from 0.3.33.
-        let tau = 0.006+0.028+0.014
-        let alpha: CGFloat = finishing ? 1 : CGFloat(1-exp(-dt/tau))
+        let alpha:CGFloat = finishing ? 1 : stroke.calligraphy.positionWeight(dt:dt)
         let p = lerp(previous,raw,alpha)
         let r = radius(stroke)
-        if distance(previous,p) > 0.08 || abs(stroke.samples[stroke.samples.count-1].radius-r) > 0.05 {
+        let delta=distance(previous,p)
+        let threshold=max(0.08,min(0.22,stroke.width*0.008))
+        // Preserve pressure-only samples even when the pen barely moves.
+        if delta>threshold || abs(stroke.samples[stroke.samples.count-1].radius-r)>0.05 ||
+           (finishing && delta>0.0001) {
             stroke.samples.append(MetalInkSample(point:p,radius:r))
-        } else if finishing && distance(previous,raw) > 0.0001 {
-            stroke.samples.append(MetalInkSample(point:raw,radius:r))
+            changed=true
         }
         stroke.raw = raw; stroke.timestamp = event.timestamp
         if finishing,stroke.tool == .inkBrush,stroke.usesPressure,stroke.calligraphy.taper>0,stroke.samples.count > 1 {
@@ -497,8 +507,14 @@ final class InkView: NSView {
                 stroke.samples[i].radius *= stroke.calligraphy.taperFactor(t)
             }
         }
-        stroke.rebuildTail(finished:finishing)
-        requestRender()
+        if finishing {
+            // Finalize even if mouseUp did not add a point; keep the
+            // original release position and taper unchanged.
+            stroke.rebuildTail(finished:true)
+        } else if changed {
+            stroke.curvePending=true
+            requestRender()
+        }
     }
     override func mouseDragged(with event:NSEvent) {
         if let geometry=geometryStart {
@@ -607,7 +623,9 @@ final class HueStrip: NSView {
     override func mouseDragged(with event: NSEvent) { pick(event) }
     private func pick(_ event: NSEvent) {
         let range = ToolbarStyle.range(ToolbarStyle.track(bounds))
-        hue = max(0,min(1,(convert(event.locationInWindow,from:nil).x-range.minX)/max(1,range.width)))
+        let next=max(0,min(1,(convert(event.locationInWindow,from:nil).x-range.minX)/max(1,range.width)))
+        guard next != hue else { return }
+        hue=next
         onColor?(NSColor(hue:hue,saturation:1,brightness:1,alpha:1))
     }
 }
@@ -642,8 +660,10 @@ final class InkColorField: NSView {
     private func pick(_ event: NSEvent) {
         let p = convert(event.locationInWindow,from:nil)
         let range = ToolbarStyle.range(ToolbarStyle.track(bounds))
-        saturation = max(0,min(1,(p.x-range.minX)/max(1,range.width)))
-        brightness = 1-max(0,min(1,(p.y-range.minY)/max(1,range.height)))
+        let sat=max(0,min(1,(p.x-range.minX)/max(1,range.width)))
+        let val=1-max(0,min(1,(p.y-range.minY)/max(1,range.height)))
+        guard sat != saturation || val != brightness else { return }
+        saturation=sat; brightness=val
         onChange?(saturation,brightness)
     }
 }

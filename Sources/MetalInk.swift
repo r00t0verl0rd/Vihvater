@@ -19,7 +19,17 @@ struct CalligraphySettings {
     var sensitivity:CGFloat = 1
     var minimumWidth:CGFloat = 0.025
     var taper:CGFloat = 0.76
+    var smoothing:CGFloat = 0.85
     static let standard=CalligraphySettings()
+    // Time-based rather than per-event smoothing, so tablet and mouse
+    // sampling rates do not change the feel. The default retains the
+    // previous 48 ms time constant, including the ink-like release tail.
+    func positionWeight(dt:TimeInterval)->CGFloat {
+        let amount=max(0,min(1,smoothing))
+        guard amount>0 else { return 1 }
+        let tau=0.006+0.058*Double(amount*amount)
+        return CGFloat(1-exp(-max(0,dt)/tau))
+    }
     func pressureRadius(width:CGFloat,pressure:CGFloat,speed:CGFloat)->CGFloat {
         let p=max(0,min(1,pressure))
         let exponent=1.65-1.25*max(0,min(1,sensitivity))
@@ -53,6 +63,7 @@ final class MetalInkStroke {
     private(set) var stableBounds=CGRect.null
     private(set) var tailBounds=CGRect.null
     private(set) var revision=0
+    var curvePending=false
     var raw=CGPoint.zero
     var point=CGPoint.zero
     var lastRadius:CGFloat=0
@@ -108,15 +119,32 @@ final class MetalInkStroke {
         revision+=1
     }
     private func distance(_ a:CGPoint,_ b:CGPoint)->CGFloat { hypot(b.x-a.x,b.y-a.y) }
-    private func unit(_ a: CGPoint,_ b: CGPoint) -> CGPoint {
-        let d = distance(a,b)
-        return d > 0.001 ? CGPoint(x:(b.x-a.x)/d,y:(b.y-a.y)/d) : .zero
+    // Local spatial smoothing of the filtered centerline. Distance
+    // weighting prevents sparse points from pulling a nearby point too
+    // far. Endpoints are never shifted. The two provisional intervals
+    // provide the lookahead needed for a stable committed prefix.
+    private func center(at index:Int)->CGPoint {
+        let b=samples[index].point
+        guard calligraphy.smoothing>0,index>0,index<samples.count-1 else { return b }
+        let a=samples[index-1].point,c=samples[index+1].point
+        let h0=distance(a,b),h1=distance(b,c)
+        guard h0>0.001,h1>0.001 else { return b }
+        let t=h0/(h0+h1)
+        let chord=CGPoint(x:a.x+(c.x-a.x)*t,y:a.y+(c.y-a.y)*t)
+        // Do not round away intentional cusps; concentrate the filter
+        // on the shallow direction changes typical of hand-drawn arcs.
+        let cosine=((b.x-a.x)*(c.x-b.x)+(b.y-a.y)*(c.y-b.y))/(h0*h1)
+        let corner=max(0,min(1,(cosine+0.2)/1.2))
+        let weight=0.48*calligraphy.smoothing*corner
+        return CGPoint(x:b.x+(chord.x-b.x)*weight,y:b.y+(chord.y-b.y)*weight)
     }
-    private func tangent(_ a: CGPoint,_ b: CGPoint,_ c: CGPoint) -> CGPoint {
-        let u = unit(a,b), v = unit(b,c)
-        if distance(a,b) < 0.001 { return v }
-        if distance(b,c) < 0.001 { return u }
-        return CGPoint(x:(u.x+v.x)/2,y:(u.y+v.y)/2)
+    private func tangent(_ a:CGPoint,_ b:CGPoint,_ c:CGPoint)->CGPoint {
+        let h0=distance(a,b),h1=distance(b,c)
+        if h0<0.001 { return h1>0.001 ? CGPoint(x:(c.x-b.x)/h1,y:(c.y-b.y)/h1) : .zero }
+        if h1<0.001 { return CGPoint(x:(b.x-a.x)/h0,y:(b.y-a.y)/h0) }
+        let ux=(b.x-a.x)/h0,uy=(b.y-a.y)/h0
+        let vx=(c.x-b.x)/h1,vy=(c.y-b.y)/h1
+        return CGPoint(x:(ux+vx)/2,y:(uy+vy)/2)
     }
     // Shape-preserving radius slopes (weighted harmonic mean).
     // Equal adjacent slopes give a continuous thickness derivative;
@@ -131,46 +159,51 @@ final class MetalInkStroke {
         let w0=2*h1+h0,w1=h1+2*h0
         return (w0+w1)/(w0/d0+w1/d1)
     }
-    // Distance-weighted Catmull–Rom-style cubic Hermite interpolation:
-    // neighbouring segments share tangent directions, even at irregular
-    // input intervals. Chord-sized handles avoid overshooting sharp turns.
-    private func segment(_ i: Int, into output: inout [MetalInkSegment]) {
-        let points = samples
-        let a = points[i], b = points[i+1]
-        let d = distance(a.point,b.point)
-        if d < 0.001 {
-            output.append(MetalInkSegment(a.point,a.radius,b.point,b.radius))
+    // Cubic centerline with a screen-space error bound. A straight,
+    // constant-width interval is a single exact swept nib; a bend is
+    // subdivided only as far as the chord-error and radius-error require.
+    private func segment(_ index:Int,into output:inout [MetalInkSegment]) {
+        let a=samples[index],b=samples[index+1]
+        let p0=center(at:index),p3=center(at:index+1)
+        let d=distance(p0,p3)
+        if d<0.001 {
+            output.append(MetalInkSegment(p0,a.radius,p3,b.radius))
             return
         }
-        let p0 = points[max(0,i-1)].point
-        let p3 = points[min(points.count-1,i+2)].point
-        let t0 = tangent(p0,a.point,b.point), t1 = tangent(a.point,b.point,p3)
-        let k = d/3
-        let c1 = CGPoint(x:a.point.x+t0.x*k,y:a.point.y+t0.y*k)
-        let c2 = CGPoint(x:b.point.x-t1.x*k,y:b.point.y-t1.y*k)
-        let length = distance(a.point,c1)+distance(c1,c2)+distance(c2,b.point)
-        // The old engine used samples up to 18 points apart, causing visible
-        // facets. Use fine spatial tessellation, finer still as curvature grows.
-        let curve = max(0,length-d)
-        // Thin, tilted nibs need finer sampling in bends. Straight
-        // segments keep the existing inexpensive tangent ribbon.
-        let nibWidth = min(a.radius,b.radius)*ratio*2
-        let spacing = curve > 0.01 ? max(0.65,min(2.5,nibWidth*0.65)) : 2.5
-        let steps = max(1,min(512,Int(ceil(max(length/spacing,sqrt(curve)*8,abs(b.radius-a.radius)/0.2)))))
-        let m0=radiusSlope(at:i)*d,m1=radiusSlope(at:i+1)*d
-        var last = a.point, lastR = a.radius
+        let amount=max(0,min(1,calligraphy.smoothing))
+        let chord=CGPoint(x:(p3.x-p0.x)/d,y:(p3.y-p0.y)/d)
+        let t0=amount>0 ? tangent(center(at:max(0,index-1)),p0,p3) : chord
+        let t1=amount>0 ? tangent(p0,p3,center(at:min(samples.count-1,index+2))) : chord
+        let k=d/3
+        let c1=CGPoint(x:p0.x+t0.x*k,y:p0.y+t0.y*k)
+        let c2=CGPoint(x:p3.x-t1.x*k,y:p3.y-t1.y*k)
+        // Bound the deviation of a cubic from its piecewise linear
+        // interpolation using max |P''|/(8*n*n). Tighten for thin nibs.
+        let acceleration0=hypot(p0.x-2*c1.x+c2.x,p0.y-2*c1.y+c2.y)
+        let acceleration1=hypot(c1.x-2*c2.x+p3.x,c1.y-2*c2.y+p3.y)
+        let nibWidth=min(a.radius,b.radius)*ratio*2
+        let tolerance=max(0.035,min(0.14-0.065*amount,nibWidth*0.12))
+        let geometrySteps=sqrt(0.75*max(acceleration0,acceleration1)/tolerance)
+        let m0=radiusSlope(at:index)*d,m1=radiusSlope(at:index+1)*d
+        let dr=b.radius-a.radius
+        let radiusA=m0+m1-2*dr
+        let radiusB=3*dr-2*m0-m1
+        let radiusAcceleration=max(abs(2*radiusB),abs(6*radiusA+2*radiusB))
+        let radiusSteps=sqrt(radiusAcceleration/(8*tolerance))
+        let steps=max(1,min(512,Int(ceil(max(geometrySteps,radiusSteps)))))
+        // Horner form uses fewer multiplies than Bernstein evaluation.
+        let x1=3*(c1.x-p0.x),y1=3*(c1.y-p0.y)
+        let x2=3*(c2.x-c1.x)-x1,y2=3*(c2.y-c1.y)-y1
+        let x3=p3.x-p0.x-x1-x2,y3=p3.y-p0.y-y1-y2
+        var last=p0,lastR=a.radius
         for j in 1...steps {
-            let t = CGFloat(j)/CGFloat(steps), u = 1-t
-            let p = CGPoint(x:u*u*u*a.point.x+3*u*u*t*c1.x+3*u*t*t*c2.x+t*t*t*b.point.x,
-                            y:u*u*u*a.point.y+3*u*u*t*c1.y+3*u*t*t*c2.y+t*t*t*b.point.y)
-            let t2=t*t,t3=t2*t
-            let eased=t2*(3-2*t)
-            let slope0=(t3-2*t2+t)*m0
-            let slope1=(t3-t2)*m1
-            let interpolated=a.radius+(b.radius-a.radius)*eased+slope0+slope1
-            let r=max(min(a.radius,b.radius),min(max(a.radius,b.radius),interpolated))
-            output.append(MetalInkSegment(last,lastR,p,r))
-            last = p; lastR = r
+            let t=CGFloat(j)/CGFloat(steps)
+            let p=j==steps ? p3 : CGPoint(x:((x3*t+x2)*t+x1)*t+p0.x,
+                                         y:((y3*t+y2)*t+y1)*t+p0.y)
+            let value=((radiusA*t+radiusB)*t+m0)*t+a.radius
+            let radius=j==steps ? b.radius : max(min(a.radius,b.radius),min(max(a.radius,b.radius),value))
+            output.append(MetalInkSegment(last,lastR,p,radius))
+            last=p; lastR=radius
         }
     }
 
@@ -178,6 +211,7 @@ final class MetalInkStroke {
     // modified, so the GPU can upload it incrementally. The provisional
     // tail can be erased/replaced without leaving a ghost at its old position.
     func rebuildTail(finished:Bool=false) {
+        curvePending=false
         let count=samples.count
         let limit=finished ? max(0,count-1) : max(0,count-3)
         if committedCount<limit {
@@ -187,14 +221,18 @@ final class MetalInkStroke {
             stable.append(contentsOf:added)
             committedCount=limit
         }
+        // Reuse provisional storage instead of allocating a new array
+        // on each input event.
         var next:[MetalInkSegment]=[]
+        swap(&next,&tail)
+        next.removeAll(keepingCapacity:true)
         if count==1,let first=samples.first {
             next.append(MetalInkSegment(first.point,first.radius,first.point,first.radius))
         } else if committedCount<count-1 {
             for index in committedCount..<(count-1) { segment(index,into:&next) }
         }
-        tail=next
         tailBounds=next.reduce(CGRect.null) { $0.union(Self.bounds(of:$1)) }
+        swap(&next,&tail)
         revision+=1
     }
 }
@@ -460,7 +498,7 @@ final class MetalInkRenderer {
         if fresh {
             // Fast clear once per gesture. Old halo data cannot leak
             // into blank corners of the new gesture's bounding box.
-            clearTexture(stableMask,command)
+            if stroke.tool != .eraser { clearTexture(stableMask,command) }
             clearTexture(mask,command)
             if stroke.hasGlow {
                 clearTexture(halo,command)
@@ -468,6 +506,12 @@ final class MetalInkRenderer {
             }
             maskStroke=stroke; maskCount=0; previousTail = .null
             gaussian=stroke.hasGlow ? Gaussian(near:stroke.nearSigma,far:stroke.farSigma,scale:scale/2) : nil
+        }
+        if stroke.tool == .eraser {
+            stamp(stroke.stable,start:maskCount,target:mask,stroke:stroke,command:command)
+            maskCount=stroke.stable.count
+            maskRevision=stroke.revision
+            return
         }
         var dirty=previousTail.union(stroke.tailBounds)
         if maskCount<stroke.stable.count {
@@ -485,7 +529,7 @@ final class MetalInkRenderer {
                 to:mask,destinationSlice:0,destinationLevel:0,destinationOrigin:rect.origin)
             blit.endEncoding()
             stamp(stroke.tail,start:0,target:mask,stroke:stroke,command:command)
-            blur(dirty.insetBy(dx:-3,dy:-3),stroke:stroke,command:command)
+            if stroke.hasGlow { blur(dirty.insetBy(dx:-3,dy:-3),stroke:stroke,command:command) }
         }
         maskCount=stroke.stable.count
         previousTail=stroke.tailBounds
@@ -630,7 +674,7 @@ final class MetalInkRenderer {
             curve.samples.append(MetalInkSample(point:point,radius:6))
             curve.rebuildTail()
         }
-        try check(curve.stable.isEmpty && curve.tail.count>10,"initial cubic tail")
+        try check(curve.stable.isEmpty && curve.tail.count>2,"initial cubic tail")
         curve.samples.append(MetalInkSample(point:CGPoint(x:180,y:60),radius:4))
         curve.rebuildTail()
         let prefix=curve.stable
@@ -654,6 +698,22 @@ final class MetalInkRenderer {
         let last=curve.stable.last?.b
         try check(last?.x==195 && last?.y==105 && last?.z==1,"endpoint and pressure")
         let standard=CalligraphySettings.standard
+        var unfiltered=standard; unfiltered.smoothing=0
+        var maximum=standard; maximum.smoothing=1
+        try check(unfiltered.positionWeight(dt:1.0/60)==1 &&
+                  maximum.positionWeight(dt:1.0/60)<standard.positionWeight(dt:1.0/60),
+                  "adjustable time-based smoothing")
+        let straight=MetalInkStroke(color:.white,tool:.inkBrush,width:10,bend:0,effect:0,pressureAllowed:false)
+        straight.samples=[MetalInkSample(point:CGPoint(x:10,y:20),radius:5),
+                          MetalInkSample(point:CGPoint(x:210,y:20),radius:5)]
+        straight.rebuildTail(finished:true)
+        try check(straight.stable.count==1 && straight.tail.isEmpty,"straight constant-width stroke uses one segment")
+        let rawCurve=MetalInkStroke(color:.white,tool:.inkBrush,width:10,bend:0,effect:0,pressureAllowed:false,calligraphy:unfiltered)
+        rawCurve.samples=[MetalInkSample(point:CGPoint(x:0,y:0),radius:5),
+                          MetalInkSample(point:CGPoint(x:40,y:20),radius:5),
+                          MetalInkSample(point:CGPoint(x:80,y:0),radius:5)]
+        rawCurve.rebuildTail(finished:true)
+        try check(rawCurve.stable.count==2,"zero smoothing preserves polygonal input")
         var soft=standard; soft.sensitivity=0
         let highResponse=standard.pressureRadius(width:20,pressure:0.25,speed:0)
         let lowResponse=soft.pressureRadius(width:20,pressure:0.25,speed:0)
