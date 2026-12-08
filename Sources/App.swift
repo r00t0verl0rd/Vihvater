@@ -6,9 +6,10 @@ import CoreVideo
 import UniformTypeIdentifiers
 
 @MainActor
-final class App: NSObject, NSApplicationDelegate, NSWindowDelegate {
-    let settings = NSWindow(contentRect: NSRect(x: 0,y: 0,width: 480,height: 470),
-                            styleMask: [.titled,.closable,.miniaturizable], backing: .buffered, defer: false)
+final class App: NSObject, NSApplicationDelegate, NSWindowDelegate, NSPopoverDelegate {
+    private let settingsPopover = NSPopover()
+    private var settingsButton: NSButton?
+    private var openButton: NSButton?
     let mode = NSPopUpButton(), monitor = NSPopUpButton(), microphone = NSPopUpButton()
     let resolution = NSPopUpButton(), fps = NSPopUpButton(), bitrate = NSPopUpButton()
     let start = NSButton(title: "Начать запись", target: nil, action: nil)
@@ -48,10 +49,8 @@ final class App: NSObject, NSApplicationDelegate, NSWindowDelegate {
 
     func applicationDidFinishLaunching(_ notification: Notification) {
         NSApp.setActivationPolicy(.regular)
-        settings.title = "Vihvater"
-        settings.isReleasedWhenClosed = false
-        settings.delegate = self
-        settings.center()
+        settingsPopover.behavior = .transient
+        settingsPopover.delegate = self
         mode.addItems(withTitles: ["Холст", "Область экрана", "Весь монитор"])
         resolution.addItems(withTitles: ["720p","1080p","1440p","2160p","Исходное"])
         fps.addItems(withTitles: ["15","24","30","60"])
@@ -103,7 +102,10 @@ final class App: NSObject, NSApplicationDelegate, NSWindowDelegate {
           stack.trailingAnchor.constraint(lessThanOrEqualTo: content.trailingAnchor,constant: -24),
           stack.topAnchor.constraint(equalTo: content.topAnchor,constant: 24),
           stack.bottomAnchor.constraint(lessThanOrEqualTo: content.bottomAnchor,constant: -16)])
-        settings.contentView = content
+        let controller = NSViewController()
+        controller.view = content
+        settingsPopover.contentViewController = controller
+        settingsPopover.contentSize = CGSize(width: 455,height: 440)
         item = NSStatusBar.system.statusItem(withLength: NSStatusItem.variableLength)
         updateStatusIcon()
         let menu = NSMenu()
@@ -125,7 +127,7 @@ final class App: NSObject, NSApplicationDelegate, NSWindowDelegate {
         appMenu.addItem(withTitle: "Выход", action: #selector(quit), keyEquivalent: "q").target = self
         appMenuItem.submenu = appMenu; NSApp.mainMenu = main
         NotificationCenter.default.addObserver(self, selector: #selector(displayChanged), name: NSApplication.didChangeScreenParametersNotification, object: nil)
-        showSettings()
+        if let screen = selectedScreen { createToolbar(screen: screen) }
     }
 
     @objc func refreshDevices() {
@@ -152,7 +154,7 @@ final class App: NSObject, NSApplicationDelegate, NSWindowDelegate {
     }
     @objc func displayChanged() {
         if recording { toggleRecord() }
-        else if !busy { closeCanvas(); refreshDevices() }
+        else if !busy { closeCanvas(); refreshDevices(); if let screen = selectedScreen { createToolbar(screen: screen) } }
     }
     @objc func changed(_ sender: NSPopUpButton) {
         for (control,key) in [(mode,"mode"),(resolution,"resolution"),(fps,"fps"),(bitrate,"bitrate")] {
@@ -161,15 +163,24 @@ final class App: NSObject, NSApplicationDelegate, NSWindowDelegate {
         if let s = selectedScreen { defaults.set(String(displayID(s)), forKey:"display") }
         let i = microphone.indexOfSelectedItem - 1
         defaults.set(microphones.indices.contains(i) ? microphones[i].uniqueID : "", forKey:"mic")
-        if sender === mode || sender === monitor { closeCanvas(); updatePrepareTitle() }
+        if sender === mode || sender === monitor {
+            closeCanvas(); updatePrepareTitle()
+            if let screen = selectedScreen { createToolbar(screen: screen); showSettings() }
+        }
     }
     func updatePrepareTitle() {
         prepare.title = ["Открыть холст", "Выбрать область", "Открыть инструменты"][max(0, mode.indexOfSelectedItem)]
     }
+    private func closeSettings() { settingsPopover.performClose(nil) }
     @objc func showSettings() {
+        guard !busy, !recording else { return }
+        if settingsPopover.isShown { closeSettings(); return }
         if !isBoard { chooseTool(.cursor) }
-        settings.makeKeyAndOrderFront(nil)
+        if toolbar == nil, let screen = selectedScreen { createToolbar(screen: screen) }
+        guard let anchor = settingsButton else { return }
+        toolbar?.makeKeyAndOrderFront(nil)
         NSApp.activate(ignoringOtherApps: true)
+        settingsPopover.show(relativeTo: anchor.bounds, of: anchor, preferredEdge: .maxY)
     }
     @objc func showTools() {
         guard !busy else { return }
@@ -177,28 +188,32 @@ final class App: NSObject, NSApplicationDelegate, NSWindowDelegate {
             if isBoard { canvas.makeKeyAndOrderFront(nil) }
             else { canvas.orderFrontRegardless() }
             toolbar?.orderFrontRegardless()
-        } else if !recording { prepareCanvas() }
+        } else if let screen = selectedScreen {
+            if toolbar == nil { createToolbar(screen: screen) }
+            toolbar?.makeKeyAndOrderFront(nil)
+        }
     }
     private func rememberBoardSize() {
-        guard let canvas = canvas, canvas.styleMask.contains(.titled),
+        guard let canvas = canvas, ink?.paper != nil,
               let size = canvas.contentView?.bounds.size else { return }
         defaults.set(Double(size.width), forKey: "boardWidth")
         defaults.set(Double(size.height), forKey: "boardHeight")
     }
     func closeCanvas() {
         rememberBoardSize()
+        closeSettings()
         selector?.orderOut(nil); selector = nil
         regionBorder?.orderOut(nil); regionBorder = nil; regionBorderView = nil
         canvas?.orderOut(nil); canvas = nil
         toolbar?.orderOut(nil); toolbar = nil
-        toolControl = nil; paperWell = nil; sizeMenu = nil; recordButton = nil; pressureToggle = nil
+        toolControl = nil; paperWell = nil; sizeMenu = nil; recordButton = nil; pressureToggle = nil; settingsButton = nil; openButton = nil
         ink = nil; region = nil
     }
     private func hideCanvas() {
         rememberBoardSize()
         canvas?.orderOut(nil)
-        toolbar?.orderOut(nil)
-        showSettings()
+        closeSettings()
+        toolbar?.orderFrontRegardless()
     }
     @objc func closeBoard() {
         guard !busy, isBoard else { return }
@@ -215,9 +230,9 @@ final class App: NSObject, NSApplicationDelegate, NSWindowDelegate {
     func windowShouldClose(_ sender: NSWindow) -> Bool {
         if sender === canvas { closeBoard(); return false }
         if sender === toolbar {
+            closeSettings()
             toolbar?.orderOut(nil)
             if !isBoard { chooseTool(.cursor); canvas?.orderOut(nil) }
-            if !recording && !isBoard { showSettings() }
             return false
         }
         return true
@@ -229,7 +244,7 @@ final class App: NSObject, NSApplicationDelegate, NSWindowDelegate {
     @objc func prepareCanvas() {
         guard !recording && !busy, let screen = selectedScreen else { return }
         if isBoard, let canvas = canvas {
-            settings.orderOut(nil)
+            closeSettings()
             canvas.makeKeyAndOrderFront(nil); toolbar?.orderFrontRegardless()
             return
         }
@@ -238,7 +253,8 @@ final class App: NSObject, NSApplicationDelegate, NSWindowDelegate {
         else { openCanvas(on: screen, rect: nil) }
     }
     func selectRegion(on screen: NSScreen, completion: @escaping (Bool)->Void) {
-        settings.orderOut(nil)
+        closeSettings()
+        toolbar?.orderOut(nil)
         let panel = KeyPanel(contentRect: screen.frame, styleMask: [.borderless], backing: .buffered, defer: false)
         panel.setFrame(screen.frame, display: true)
         panel.level = .screenSaver; panel.isOpaque = false; panel.backgroundColor = .clear
@@ -249,7 +265,7 @@ final class App: NSObject, NSApplicationDelegate, NSWindowDelegate {
             guard let self = self else { return }
             self.selector?.orderOut(nil); self.selector = nil
             if let rect = rect { self.openCanvas(on: screen, rect: rect); completion(true) }
-            else { self.showSettings(); completion(false) }
+            else { if self.toolbar == nil { self.createToolbar(screen: screen) }; self.toolbar?.orderFrontRegardless(); completion(false) }
         }
         selector = panel; panel.makeKeyAndOrderFront(nil); panel.makeFirstResponder(view)
         NSApp.activate(ignoringOtherApps: true)
@@ -274,10 +290,10 @@ final class App: NSObject, NSApplicationDelegate, NSWindowDelegate {
             frame = CGRect(x: visible.midX-size.width/2, y: visible.midY-size.height/2-50,
                            width: size.width, height: size.height)
         }
-        let style: NSWindow.StyleMask = board ? [.titled,.closable,.resizable] : [.borderless]
+        let style: NSWindow.StyleMask = board ? [.borderless,.resizable] : [.borderless]
         let p = KeyPanel(contentRect: frame, styleMask: style, backing: .buffered, defer: false)
         p.level = board ? .normal : .floating
-        p.title = board ? "Vihvater — Холст" : ""
+        p.title = ""
         p.delegate = self
         p.isOpaque = board
         p.backgroundColor = board ? boardPaper : NSColor.black.withAlphaComponent(0.01)
@@ -287,18 +303,21 @@ final class App: NSObject, NSApplicationDelegate, NSWindowDelegate {
         p.collectionBehavior = board ? [.managed] : [.canJoinAllSpaces,.fullScreenAuxiliary]
         if board {
             p.contentMinSize = CGSize(width: 240,height: 160)
-            p.standardWindowButton(.zoomButton)?.isEnabled = false
+            p.isMovable = true
+            p.isMovableByWindowBackground = false
         }
         let view = InkView(frame: CGRect(origin: .zero,size: frame.size))
         view.autoresizingMask = [.width,.height]; view.paper = board ? boardPaper : nil
         view.ink = currentColor; view.thickness = thickness; view.smoothing = smoothing
+        view.allowWindowDrag = board
         view.pressureEnabled = pressureEnabled
         view.tool = board ? .pen : .cursor; currentTool = view.tool
         p.contentView = view
         ink = view; canvas = p
         p.ignoresMouseEvents = !board
         if board { p.makeKeyAndOrderFront(nil) } else { p.orderFrontRegardless() }
-        settings.orderOut(nil)
+        closeSettings()
+        toolbar?.orderOut(nil)
         createToolbar(screen: screen)
         if rect != nil { createRegionBorder(frame: frame, screen: screen) }
     }
@@ -353,6 +372,24 @@ final class App: NSObject, NSApplicationDelegate, NSWindowDelegate {
         case 4:
             canvas.setContentSize(CGSize(width: maxW,height: maxH))
             centerBoard(on: screen); rememberBoardSize(); sender.selectItem(at: 0); return
+        case 5:
+            let dialog = NSAlert()
+            dialog.messageText = "Размер холста (пункты)"
+            dialog.addButton(withTitle: "Применить")
+            dialog.addButton(withTitle: "Отмена")
+            let width = NSTextField(string: String(Int(canvas.contentView?.bounds.width ?? 800)))
+            let height = NSTextField(string: String(Int(canvas.contentView?.bounds.height ?? 450)))
+            let row = NSStackView(views: [NSTextField(labelWithString: "Ширина"), width, NSTextField(labelWithString: "Высота"), height])
+            row.spacing = 8; row.frame = CGRect(x: 0,y: 0,width: 320,height: 28)
+            width.widthAnchor.constraint(equalToConstant: 65).isActive = true
+            height.widthAnchor.constraint(equalToConstant: 65).isActive = true
+            dialog.accessoryView = row
+            if dialog.runModal() == .alertFirstButtonReturn {
+                canvas.setContentSize(CGSize(width: min(maxW,max(240,CGFloat(width.integerValue))),
+                                             height: min(maxH,max(160,CGFloat(height.integerValue)))))
+                centerBoard(on: screen); rememberBoardSize()
+            }
+            sender.selectItem(at: 0); return
         default: return
         }
         let w = min(maxW, maxH*ratio)
@@ -370,7 +407,7 @@ final class App: NSObject, NSApplicationDelegate, NSWindowDelegate {
         let h: CGFloat = isBoard ? 112 : 92
         let p = KeyPanel(contentRect: CGRect(x: screen.visibleFrame.midX-w/2,y:screen.visibleFrame.maxY-h-38,width:w,height:h),
                         styleMask: [.titled,.closable,.utilityWindow,.nonactivatingPanel], backing: .buffered, defer: false)
-        p.title = isBoard ? "Инструменты холста" : "Рисование поверх экрана"
+        p.title = "Vihvater"
         p.level = .statusBar; p.hidesOnDeactivate = false; p.delegate = self
         p.isReleasedWhenClosed = false; p.collectionBehavior = [.canJoinAllSpaces,.fullScreenAuxiliary]
         let strip = HueStrip(frame: .zero); strip.widthAnchor.constraint(equalToConstant: 92).isActive = true
@@ -383,6 +420,9 @@ final class App: NSObject, NSApplicationDelegate, NSWindowDelegate {
         let smooth = NSSlider(value: Double(smoothing)*100,minValue: 0,maxValue:100,target:self,action:#selector(smoothChanged(_:)))
         smooth.widthAnchor.constraint(equalToConstant: 65).isActive = true; smooth.toolTip = "Сглаживание"
         let record = NSButton(title: recording ? "■ Стоп" : "● Запись",target:self,action:#selector(toggleRecord))
+        let configButton = NSButton(title:"Настройки…",target:self,action:#selector(showSettings))
+        settingsButton = configButton
+        configButton.isEnabled = !recording && !busy
         recordButton = record
         func row(_ views: [NSView]) -> NSStackView {
             let stack = NSStackView(views: views); stack.orientation = .horizontal; stack.spacing = 6; return stack
@@ -394,14 +434,16 @@ final class App: NSObject, NSApplicationDelegate, NSWindowDelegate {
         var secondViews: [NSView] = [NSTextField(labelWithString:"Толщина"),width,
             NSTextField(labelWithString:"Плавность"),smooth,
             NSButton(title:"Очистить",target:self,action:#selector(clear)),record,
-            NSButton(title:"⚙",target:self,action:#selector(showSettings))]
+            configButton]
         if !isBoard { secondViews.append(NSButton(title:"Скрыть",target:self,action:#selector(hideOverlay))) }
         let second = row(secondViews)
         let pressure = NSButton(checkboxWithTitle: "Нажим пера", target: self, action: #selector(pressureChanged(_:)))
         pressure.state = pressureEnabled ? .on : .off
         pressure.toolTip = "Толщина чернильного штриха зависит от давления планшета"
         pressureToggle = pressure
-        let stack = NSStackView(views: [first, second, row([pressure])])
+        let open = NSButton(title: isBoard ? "Открыть холст" : (mode.indexOfSelectedItem == 1 ? "Выбрать область" : "Показать слой"),target:self,action:#selector(prepareCanvas))
+        openButton = open
+        let stack = NSStackView(views: [first, second, row([pressure,open])])
         stack.orientation = .vertical; stack.alignment = .leading; stack.spacing = 4
         if isBoard {
             let well = NSColorWell(frame: .zero); well.color = boardPaper
@@ -410,7 +452,7 @@ final class App: NSObject, NSApplicationDelegate, NSWindowDelegate {
             well.heightAnchor.constraint(equalToConstant: 23).isActive = true
             paperWell = well
             let sizes = NSPopUpButton()
-            sizes.addItems(withTitles: ["Размер холста","16:9","4:3","1:1","Максимальный"])
+            sizes.addItems(withTitles: ["Размер холста","16:9","4:3","1:1","Максимальный","Свой размер…"])
             sizes.target = self; sizes.action = #selector(sizeChanged(_:)); sizeMenu = sizes
             stack.addArrangedSubview(row([NSTextField(labelWithString:"Фон"),well,
                 NSButton(title:"Тёмный",target:self,action:#selector(darkBackground)),
@@ -426,7 +468,7 @@ final class App: NSObject, NSApplicationDelegate, NSWindowDelegate {
     }
     @objc func hideOverlay() {
         guard !isBoard else { return }
-        chooseTool(.cursor); canvas?.orderOut(nil); toolbar?.orderOut(nil)
+        closeSettings(); chooseTool(.cursor); canvas?.orderOut(nil); toolbar?.orderOut(nil)
     }
     private func chooseTool(_ tool: DrawingTool) {
         currentTool = tool; ink?.tool = tool; toolControl?.selectedSegment = tool.rawValue
@@ -452,6 +494,7 @@ final class App: NSObject, NSApplicationDelegate, NSWindowDelegate {
     @objc func toggleRecord() {
         guard !busy else { return }
         if recording { Task { await stopRecording() }; return }
+        closeSettings()
         guard let screen = selectedScreen else { return }
         if canvas == nil && mode.indexOfSelectedItem == 1 {
             selectRegion(on: screen) { [weak self] ok in if ok { self?.chooseFileAndStart() } }
@@ -476,6 +519,8 @@ final class App: NSObject, NSApplicationDelegate, NSWindowDelegate {
         busy = value
         for c in [mode,monitor,microphone,resolution,fps,bitrate,prepare] as [NSControl] { c.isEnabled = !value && !recording }
         start.isEnabled = !value; stopItem.isEnabled = !value
+        settingsButton?.isEnabled = !value && !recording
+        openButton?.isEnabled = !value && !recording
         recordButton?.isEnabled = !value
         sizeMenu?.isEnabled = !value && !recording
         if isBoard {
@@ -491,7 +536,7 @@ final class App: NSObject, NSApplicationDelegate, NSWindowDelegate {
             if !CGPreflightScreenCaptureAccess() && !CGRequestScreenCaptureAccess() {
                 throw CaptureFailure.message("Разрешите запись экрана в настройках macOS и перезапустите Vihvater.")
             }
-            settings.orderOut(nil)
+            closeSettings()
             let content = try await SCShareableContent.excludingDesktopWindows(false,onScreenWindowsOnly: false)
             let filter: SCContentFilter
             let config = SCStreamConfiguration()
@@ -507,7 +552,7 @@ final class App: NSObject, NSApplicationDelegate, NSWindowDelegate {
                 guard let display = content.displays.first(where: { $0.displayID == displayID(screen) }) else {
                     throw CaptureFailure.message("Монитор отключён.")
                 }
-                let hiddenIDs = [settings.windowNumber,toolbar?.windowNumber ?? -1,regionBorder?.windowNumber ?? -1]
+                let hiddenIDs = [toolbar?.windowNumber ?? -1,regionBorder?.windowNumber ?? -1]
                 filter = SCContentFilter(display: display, excludingWindows: content.windows.filter { hiddenIDs.contains(Int($0.windowID)) })
                 if let rect = region {
                     config.sourceRect = rect
@@ -563,7 +608,7 @@ final class App: NSObject, NSApplicationDelegate, NSWindowDelegate {
         recorder = nil; recording = false; started = nil
         regionBorderView?.recording = false
         start.title = "Начать запись"; stopItem.title = start.title; recordButton?.title = "● Запись"; updateStatusIcon()
-        setBusy(false); if isBoard { canvas?.makeKeyAndOrderFront(nil) } else { showSettings() }
+        setBusy(false); if isBoard { canvas?.makeKeyAndOrderFront(nil) } else { chooseTool(.cursor) }; toolbar?.orderFrontRegardless()
     }
     func alert(_ error: Error) {
         let alert = NSAlert(error:error); alert.runModal()
@@ -575,6 +620,7 @@ final class App: NSObject, NSApplicationDelegate, NSWindowDelegate {
     }
     func applicationShouldTerminate(_ sender: NSApplication) -> NSApplication.TerminateReply {
         if busy { return .terminateCancel }
+        closeSettings()
         if recording {
             Task { await stopRecording(); sender.reply(toApplicationShouldTerminate: true) }
             return .terminateLater

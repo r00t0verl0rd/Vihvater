@@ -14,6 +14,7 @@ final class InkView: NSView {
     var ink = NSColor.systemBlue
     var thickness: CGFloat = 4
     var pressureEnabled = true
+    var allowWindowDrag = false
     var smoothing: CGFloat = 0.65
     var tool: DrawingTool = .pen
     var paper: NSColor? = NSColor(srgbRed: 0.11, green: 0.11, blue: 0.12, alpha: 1) { didSet { needsDisplay = true } }
@@ -61,6 +62,9 @@ final class InkView: NSView {
         ctx.restoreGState()
     }
     override func mouseDown(with event: NSEvent) {
+        if allowWindowDrag && event.modifierFlags.contains(.option) {
+            window?.performDrag(with: event); return
+        }
         guard tool != .cursor else { return }
         window?.makeFirstResponder(self)
         let p = convert(event.locationInWindow, from: nil)
