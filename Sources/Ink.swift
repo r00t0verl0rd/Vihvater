@@ -47,8 +47,11 @@ final class InkView: NSView {
         var glowPower: CGFloat { pow(max(0,min(1,glow)),0.9) }
         var nearBlur: CGFloat { max(0.5,width*(0.35+0.55*glowPower)) }
         var farBlur: CGFloat { max(0.5,width*(0.45+2.1*glowPower)) }
+        var eraserBlur: CGFloat { max(0.5,width*0.5*glowPower) }
         var glowPadding: CGFloat {
-            tool == .inkBrush && glow > 0 ? ceil(farBlur*3+4) : 0
+            guard glow > 0 else { return 0 }
+            if tool == .eraser { return ceil(eraserBlur*3+4) }
+            return tool == .inkBrush ? ceil(farBlur*3+4) : 0
         }
         var bounds: CGRect {
             let b = committedBounds.union(tailBounds)
@@ -62,13 +65,23 @@ final class InkView: NSView {
         }
     }
     var ink = NSColor.systemBlue
-    var thickness: CGFloat = 4 { didSet { refreshDrawingCursor() } }
+    private var thickness: CGFloat = 4
     var pressureEnabled = true
     var glowIntensity: CGFloat = 1
+    var eraserOpacity: CGFloat = 1
+    var eraserSoftness: CGFloat = 0
+    func configureTool(_ selected: DrawingTool,diameter: CGFloat) {
+        let size = DrawingTool.clampedDiameter(diameter)
+        guard tool != selected || thickness != size else { return }
+        tool = selected
+        thickness = size
+        refreshDrawingCursor()
+    }
     var allowWindowDrag = false { didSet {
-        if !allowWindowDrag {
+        if oldValue != allowWindowDrag && !allowWindowDrag {
+            let wasVisible = geometryVisible
             optionGeometry = false; geometryStart = nil
-            needsDisplay = true
+            if wasVisible { needsDisplay = true }
             refreshDrawingCursor()
         }
     } }
@@ -91,7 +104,6 @@ final class InkView: NSView {
     var editingGeometry = false { didSet {
         if oldValue != editingGeometry { needsDisplay = true; refreshDrawingCursor() }
     } }
-    var onGeometryChange: (() -> Void)?
     var onGeometryEnd: (() -> Void)?
     private var geometryStart: (mouse: CGPoint, frame: CGRect, screen: CGRect, edges: Int)?
     private let grip: CGFloat = 18
@@ -305,19 +317,76 @@ final class InkView: NSView {
             if e & 8 != 0 { b = min(t-160,max(limit.minY,f.minY+dy)) }
             next = CGRect(x:l,y:b,width:r-l,height:t-b).integral
         }
-        if next != window.frame {
-            window.setFrame(next,display:true)
+        guard next != window.frame else { return }
+        if e == 0 {
+            // Moving an unchanged backing store is a WindowServer operation.
+            // Do not repaint the ink or rebuild toolbar/cursor geometry.
+            window.setFrameOrigin(next.origin)
+        } else {
+            window.setFrame(next,display:false)
             needsDisplay = true
-            window.invalidateCursorRects(for:self)
-            onGeometryChange?()
         }
     }
     private let smoothing: CGFloat = 1
-    var tool: DrawingTool = .inkBrush { didSet { refreshDrawingCursor() } }
+    private(set) var tool: DrawingTool = .inkBrush
     var paper: NSColor? = NSColor(srgbRed: 0.11, green: 0.11, blue: 0.12, alpha: 1) { didSet { needsDisplay = true } }
     private var strokes: [Stroke] = []
     private var undone: [Stroke] = []
     private var active: Stroke?
+    private var cachedInkContext: CGContext?
+    private var cachedInkImage: CGImage?
+    private var cachedInkExtent = CGSize.zero
+    private var cachedInkCount = 0
+    private var cachedBackingScale: CGFloat = 0
+    private func discardInkCache() {
+        cachedInkImage = nil
+        cachedInkContext = nil
+        cachedInkCount = 0
+        cachedInkExtent = .zero
+    }
+    private func completedInkImage() -> CGImage? {
+        guard !strokes.isEmpty else { discardInkCache(); return nil }
+        let backing = window?.backingScaleFactor ?? 1
+        if cachedInkCount > strokes.count || cachedBackingScale != backing ||
+            bounds.width > cachedInkExtent.width || bounds.height > cachedInkExtent.height {
+            discardInkCache()
+        }
+        if cachedInkContext == nil {
+            // Cover the monitor so moving/resizing the board does not rebuild
+            // the cache. Limit the backing allocation to 32 MiB; retain vectors
+            // as the source of truth for history and oversized surfaces.
+            let screen = window?.screen?.frame.size ?? bounds.size
+            let logicalWidth = ceil(max(bounds.width,screen.width))
+            let logicalHeight = ceil(max(bounds.height,screen.height))
+            guard logicalWidth > 0,logicalHeight > 0 else { return nil }
+            let scale = min(backing,sqrt(CGFloat(8_388_608)/(logicalWidth*logicalHeight)))
+            guard scale >= 1 else { return nil }
+            let w = Int(floor(logicalWidth*scale)), h = Int(floor(logicalHeight*scale))
+            guard let bitmap = CGContext(data:nil,width:w,height:h,bitsPerComponent:8,bytesPerRow:0,
+                space:CGColorSpace(name:CGColorSpace.sRGB) ?? CGColorSpaceCreateDeviceRGB(),
+                bitmapInfo:CGImageAlphaInfo.premultipliedLast.rawValue) else { return nil }
+            cachedInkContext = bitmap
+            cachedBackingScale = backing
+            cachedInkExtent = CGSize(width:CGFloat(w)/scale,height:CGFloat(h)/scale)
+            bitmap.translateBy(x:0,y:CGFloat(h))
+            bitmap.scaleBy(x:scale,y:-scale)
+        }
+        guard let bitmap = cachedInkContext else { return nil }
+        if cachedInkCount < strokes.count {
+            cachedInkImage = nil
+            for index in cachedInkCount..<strokes.count { render(strokes[index],bitmap) }
+            cachedInkCount = strokes.count
+            cachedInkImage = bitmap.makeImage()
+        }
+        return cachedInkImage
+    }
+    private func drawCompletedInk(_ image: CGImage,in ctx: CGContext) {
+        ctx.saveGState()
+        ctx.translateBy(x:0,y:cachedInkExtent.height)
+        ctx.scaleBy(x:1,y:-1)
+        ctx.draw(image,in:CGRect(origin:.zero,size:cachedInkExtent))
+        ctx.restoreGState()
+    }
     // Keep only the most recent clear, until another stroke begins.
     private var cleared: (strokes:[Stroke],undone:[Stroke])?
     var onHistoryChange: (() -> Void)?
@@ -332,13 +401,26 @@ final class InkView: NSView {
         ctx.saveGState()
         ctx.clear(dirtyRect)
         (paper ?? NSColor.black.withAlphaComponent(0.01)).setFill(); dirtyRect.fill()
-        // Composite the ink separately so an eraser never erases the paper.
-        ctx.beginTransparencyLayer(auxiliaryInfo: nil)
-        for stroke in strokes where stroke.bounds.insetBy(dx:-2,dy:-2).intersects(dirtyRect) {
-            render(stroke,ctx)
+        // Reuse finished ink; only the active stroke is rendered on pointer
+        // events. A separate layer is needed only for a live eraser or fallback.
+        if let image = completedInkImage() {
+            if let active = active,active.tool == .eraser {
+                ctx.beginTransparencyLayer(auxiliaryInfo:nil)
+                drawCompletedInk(image,in:ctx)
+                render(active,ctx)
+                ctx.endTransparencyLayer()
+            } else {
+                drawCompletedInk(image,in:ctx)
+                if let active = active { render(active,ctx) }
+            }
+        } else if !strokes.isEmpty || active != nil {
+            ctx.beginTransparencyLayer(auxiliaryInfo:nil)
+            for stroke in strokes where stroke.bounds.insetBy(dx:-2,dy:-2).intersects(dirtyRect) {
+                render(stroke,ctx)
+            }
+            if let active = active { render(active,ctx) }
+            ctx.endTransparencyLayer()
         }
-        if let active = active { render(active,ctx) }
-        ctx.endTransparencyLayer()
         ctx.restoreGState()
         if geometryVisible { drawGeometryHandles() }
     }
@@ -346,7 +428,7 @@ final class InkView: NSView {
     private func render(_ stroke: Stroke, _ ctx: CGContext) {
         ctx.saveGState()
         if stroke.tool == .eraser {
-            ctx.setBlendMode(.clear); ctx.setFillColor(NSColor.black.cgColor)
+            ctx.setBlendMode(.destinationOut); ctx.setFillColor(stroke.color.cgColor)
         } else {
             ctx.setFillColor(stroke.color.cgColor)
         }
@@ -358,7 +440,16 @@ final class InkView: NSView {
             ctx.addPath(stroke.committed); ctx.addPath(stroke.tail)
             ctx.fillPath(using:.winding)
         }
-        if stroke.tool == .inkBrush && stroke.glow > 0 {
+        if stroke.tool == .eraser && stroke.glow > 0 {
+            // Erase with an alpha mask, never paint a visible glow.
+            ctx.setAlpha(stroke.color.alphaComponent)
+            ctx.beginTransparencyLayer(auxiliaryInfo:nil)
+            ctx.setFillColor(NSColor.black.cgColor)
+            ctx.setShadow(offset:.zero,blur:stroke.eraserBlur,
+                color:NSColor.black.withAlphaComponent(stroke.glowPower).cgColor)
+            fillStroke()
+            ctx.endTransparencyLayer()
+        } else if stroke.tool == .inkBrush && stroke.glow > 0 {
             let power = stroke.glowPower
             // Composite the two halos and opaque core as one stroke, then
             // apply ink opacity once. Avoid dark seams or doubled core alpha.
@@ -509,9 +600,10 @@ final class InkView: NSView {
         window?.makeFirstResponder(self)
         pointerEvent(event)
         let p = convert(event.locationInWindow,from:nil)
-        let stroke = Stroke(color:ink,width:tool.nominalDiameter(thickness),
+        let strokeColor = tool == .eraser ? NSColor.black.withAlphaComponent(eraserOpacity) : ink
+        let stroke = Stroke(color:strokeColor,width:tool.nominalDiameter(thickness),
                             tool:tool,smoothing:max(0,min(1,smoothing)),pressureAllowed:tool == .inkBrush && pressureEnabled,
-                            glow:tool == .inkBrush ? max(0,min(1,glowIntensity)) : 0)
+                            glow:tool == .eraser ? eraserSoftness : max(0,min(1,glowIntensity)))
         if stroke.pressureAllowed, let pressure = tabletPressure(event) {
             stroke.usesPressure = true; stroke.pressure = pressure
         }
@@ -567,9 +659,10 @@ final class InkView: NSView {
         rebuildTail(stroke,finished:finishing)
     }
     override func mouseDragged(with event: NSEvent) {
-        if geometryStart != nil {
+        if let geometry = geometryStart {
             changeGeometry(keepingAspect:event.modifierFlags.contains(.shift))
-            pointerEvent(event)
+            if geometry.edges == 0 { NSCursor.closedHand.set() }
+            else { pointerEvent(event) }
             return
         }
         guard let stroke = active else { return }
@@ -604,7 +697,7 @@ final class InkView: NSView {
         guard active == nil else { return }
         if canRestoreClear { clear(); return }
         if let s = strokes.popLast() {
-            undone.append(s); invalidate(s.bounds); onHistoryChange?()
+            undone.append(s); discardInkCache(); invalidate(s.bounds); onHistoryChange?()
         }
     }
     func redoStroke() {
@@ -626,6 +719,7 @@ final class InkView: NSView {
             strokes.removeAll()
             undone.removeAll()
         }
+        discardInkCache()
         needsDisplay = true
         onHistoryChange?()
     }
@@ -670,7 +764,7 @@ enum ToolbarStyle {
 
 final class HueStrip: NSView {
     var onColor: ((NSColor) -> Void)?
-    var hue: CGFloat = 0.6 { didSet { needsDisplay = true } }
+    var hue: CGFloat = 0.6 { didSet { if oldValue != hue { needsDisplay = true } } }
     override func acceptsFirstMouse(for event: NSEvent?) -> Bool { true }
     override func draw(_ dirtyRect: NSRect) {
         let track = ToolbarStyle.track(bounds), range = ToolbarStyle.range(track)
@@ -699,9 +793,9 @@ final class HueStrip: NSView {
 }
 
 final class InkColorField: NSView {
-    var hue: CGFloat = 0.6 { didSet { needsDisplay = true } }
-    var saturation: CGFloat = 1 { didSet { needsDisplay = true } }
-    var brightness: CGFloat = 1 { didSet { needsDisplay = true } }
+    var hue: CGFloat = 0.6 { didSet { if oldValue != hue { needsDisplay = true } } }
+    var saturation: CGFloat = 1 { didSet { if oldValue != saturation { needsDisplay = true } } }
+    var brightness: CGFloat = 1 { didSet { if oldValue != brightness { needsDisplay = true } } }
     var onChange: ((CGFloat,CGFloat)->Void)?
     override var isFlipped: Bool { true }
     override func acceptsFirstMouse(for event: NSEvent?) -> Bool { true }
@@ -735,7 +829,7 @@ final class InkColorField: NSView {
 }
 
 final class InkColorPreview: NSView {
-    var color = NSColor.white { didSet { needsDisplay = true } }
+    var color = NSColor.white { didSet { if oldValue != color { needsDisplay = true } } }
     var onSelectInk: (() -> Void)?
     override func acceptsFirstMouse(for event: NSEvent?) -> Bool { true }
     override func mouseDown(with event: NSEvent) { onSelectInk?() }
@@ -762,7 +856,7 @@ final class InkColorPreview: NSView {
 // This is an ordinary toggle button, not NSColorWell: it selects the
 // destination of the shared toolbar palette and never opens NSColorPanel.
 final class PaletteTargetButton: NSButton {
-    var color = NSColor.black { didSet { needsDisplay = true } }
+    var color = NSColor.black { didSet { if oldValue != color { needsDisplay = true } } }
     override func draw(_ dirtyRect: NSRect) {
         let track = ToolbarStyle.track(bounds)
         let active = state == .on

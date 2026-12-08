@@ -64,7 +64,25 @@ final class App: NSObject, NSApplicationDelegate, NSWindowDelegate, NSPopoverDel
     private var opacitySlider: NSSlider?
     private var glowSlider: NSSlider?
     private var glowLabel: NSTextField?
-    private var glowIntensity: CGFloat = 1
+    private var effectTitle: NSTextField?
+    private struct ToolSettings {
+        var diameter: CGFloat
+        var opacity: CGFloat
+        var effect: CGFloat
+    }
+    private var brushSettings = ToolSettings(diameter:4,opacity:1,effect:1)
+    private var eraserSettings = ToolSettings(diameter:24,opacity:1,effect:0)
+    private var selectedSettings: ToolSettings {
+        get { currentTool == .eraser ? eraserSettings : brushSettings }
+        set {
+            if currentTool == .eraser { eraserSettings = newValue }
+            else { brushSettings = newValue }
+        }
+    }
+    private var glowIntensity: CGFloat {
+        get { selectedSettings.effect }
+        set { selectedSettings.effect = newValue }
+    }
     private var opacityLabel: NSTextField?
     // HSV coordinates are the selection, not a reconstruction from RGB.
     // Black (V=0) cannot encode the user's hue or saturation in RGB.
@@ -91,8 +109,13 @@ final class App: NSObject, NSApplicationDelegate, NSWindowDelegate, NSPopoverDel
     private var recordButton: NSButton?
     private var isBoard: Bool { mode.indexOfSelectedItem == 0 }
     private var isFullScreenMode: Bool { mode.indexOfSelectedItem == 2 }
-    private var currentColor: NSColor { isBoard ? boardInk : overlayInk }
-    var thickness: CGFloat = 4
+    private var currentColor: NSColor {
+        (isBoard ? boardInk : overlayInk).withAlphaComponent(brushSettings.opacity)
+    }
+    var thickness: CGFloat {
+        get { selectedSettings.diameter }
+        set { selectedSettings.diameter = newValue }
+    }
     var currentTool: DrawingTool = .inkBrush
 
     func applicationDidFinishLaunching(_ notification: Notification) {
@@ -111,8 +134,16 @@ final class App: NSObject, NSApplicationDelegate, NSWindowDelegate, NSPopoverDel
         currentTool = isBoard ? .inkBrush : .cursor
         monitor.target = self; monitor.action = #selector(changed(_:))
         microphone.target = self; microphone.action = #selector(changed(_:))
-        thickness = defaults.object(forKey: "thickness") == nil ? 4 :
-            DrawingTool.clampedDiameter(CGFloat(defaults.double(forKey:"thickness")))
+        func savedSetting(_ key:String,_ fallback:CGFloat,_ lower:CGFloat,_ upper:CGFloat) -> CGFloat {
+            guard defaults.object(forKey:key) != nil else { return fallback }
+            let value = CGFloat(defaults.double(forKey:key))
+            return value.isFinite ? max(lower,min(upper,value)) : fallback
+        }
+        brushSettings.diameter = savedSetting("brushDiameter",savedSetting("thickness",4,1,100),1,100)
+        brushSettings.opacity = savedSetting("brushOpacity",1,0.05,1)
+        eraserSettings.diameter = savedSetting("eraserDiameter",24,1,100)
+        eraserSettings.opacity = savedSetting("eraserOpacity",1,0.05,1)
+        eraserSettings.effect = savedSetting("eraserSoftness",0,0,1)
         defaults.removeObject(forKey:"smoothing") // Smoothing is always 100%.
         if let rgb = defaults.array(forKey: "boardPaper") as? [Double], rgb.count == 3,
            rgb.allSatisfy({ $0.isFinite && $0 >= 0 && $0 <= 1 }) {
@@ -130,8 +161,7 @@ final class App: NSObject, NSApplicationDelegate, NSWindowDelegate, NSPopoverDel
         pressureEnabled = defaults.object(forKey: "pressureEnabled") == nil || defaults.bool(forKey: "pressureEnabled")
         defaults.removeObject(forKey:"brushSensitivity")
         defaults.removeObject(forKey:"brushTrail")
-        let savedGlow = defaults.object(forKey:"glowIntensity") == nil ? 1 : defaults.double(forKey:"glowIntensity")
-        glowIntensity = CGFloat(savedGlow.isFinite ? max(0,min(1,savedGlow)) : 1)
+        brushSettings.effect = savedSetting("glowIntensity",1,0,1)
         micGain.doubleValue = max(0,min(18,defaults.double(forKey: "micGainDB")))
         micGain.target = self; micGain.action = #selector(micGainChanged(_:))
         micGain.isContinuous = true
@@ -394,7 +424,7 @@ final class App: NSObject, NSApplicationDelegate, NSWindowDelegate, NSPopoverDel
         ink = nil; region = nil
         resizeButton = nil; brushLabel = nil; brushWidthSlider = nil
         hueStrip = nil; colorField = nil; colorPreview = nil; opacitySlider = nil; opacityLabel = nil
-        glowSlider = nil; glowLabel = nil
+        glowSlider = nil; glowLabel = nil; effectTitle = nil
     }
     private func hideCanvas() {
         finishResize()
@@ -426,10 +456,6 @@ final class App: NSObject, NSApplicationDelegate, NSWindowDelegate, NSPopoverDel
             return false
         }
         return true
-    }
-    func windowDidResize(_ notification: Notification) {
-        guard let window = notification.object as? NSWindow, window === canvas else { return }
-        syncCanvasControls()
     }
     func windowDidEndLiveResize(_ notification: Notification) {
         guard let window = notification.object as? NSWindow, window === canvas else { return }
@@ -512,16 +538,16 @@ final class App: NSObject, NSApplicationDelegate, NSWindowDelegate, NSPopoverDel
         }
         let view = InkView(frame: CGRect(origin: .zero,size: frame.size))
         view.autoresizingMask = [.width,.height]; view.paper = board ? boardPaper : nil
-        view.ink = currentColor; view.thickness = thickness
+        currentTool = board ? .inkBrush : .cursor
+        view.ink = currentColor
+        view.configureTool(currentTool,diameter:thickness)
         view.allowWindowDrag = board
-        if board {
-            view.onGeometryChange = { [weak self] in self?.syncCanvasControls() }
-            view.onGeometryEnd = { [weak self] in self?.rememberBoardSize() }
-        }
+        if board { view.onGeometryEnd = { [weak self] in self?.rememberBoardSize() } }
         view.pressureEnabled = pressureEnabled
-        view.glowIntensity = glowIntensity
+        view.glowIntensity = brushSettings.effect
+        view.eraserOpacity = eraserSettings.opacity
+        view.eraserSoftness = eraserSettings.effect
         view.onHistoryChange = { [weak self] in self?.syncClearButton() }
-        view.tool = board ? .inkBrush : .cursor; currentTool = view.tool
         p.contentView = view
         p.onKeyboardEvent = { [weak self] event in self?.handleDrawingKeyboard(event) ?? false }
         ink = view; canvas = p
@@ -581,16 +607,14 @@ final class App: NSObject, NSApplicationDelegate, NSWindowDelegate, NSPopoverDel
         paperButton?.color = boardPaper
         paperButton?.state = editingPaper ? .on : .off
         paperButton?.needsDisplay = true
-        // The paper is always opaque. Keep the ink opacity unchanged while
-        // choosing its background, and restore the ink controls on return.
-        let alpha = currentColor.alphaComponent
-        opacitySlider?.isEnabled = !editingPaper
-        opacitySlider?.doubleValue = Double(alpha)*100
-        opacityLabel?.stringValue = String(format:"%.0f%%",Double(alpha)*100)
+        syncToolSettingsControls()
     }
     private func setPaletteTarget(paper: Bool) {
-        editingPaper = paper && isBoard
-        syncColorControls()
+        let next = paper && isBoard
+        if editingPaper != next {
+            editingPaper = next
+            syncColorControls()
+        }
     }
     @objc func togglePaperPalette(_ sender: NSButton) {
         guard isBoard,!busy,dialogDepth == 0 else {
@@ -623,8 +647,17 @@ final class App: NSObject, NSApplicationDelegate, NSWindowDelegate, NSPopoverDel
         applyPalettePosition(position)
     }
     @objc func opacityChanged(_ sender: NSSlider) {
-        guard !editingPaper else { return }
-        setInkColor(currentColor.withAlphaComponent(CGFloat(sender.doubleValue/100)))
+        guard !editingPaper,currentTool != .cursor else { return }
+        selectedSettings.opacity = CGFloat(max(5,min(100,sender.doubleValue))/100)
+        if currentTool == .eraser {
+            ink?.eraserOpacity = eraserSettings.opacity
+            defaults.set(Double(eraserSettings.opacity),forKey:"eraserOpacity")
+        } else {
+            ink?.ink = currentColor
+            colorPreview?.color = currentColor
+            defaults.set(Double(brushSettings.opacity),forKey:"brushOpacity")
+        }
+        syncToolSettingsControls()
     }
     private func setPaper(_ color: NSColor) {
         guard isBoard, let rgb = color.usingColorSpace(.sRGB) else { return }
@@ -658,11 +691,14 @@ final class App: NSObject, NSApplicationDelegate, NSWindowDelegate, NSPopoverDel
         if isBoard {
             let title = visible ? "Закрыть" : "Открыть"
             let tip = visible ? "Закрыть холст, сохранив рисунок" : "Открыть холст"
-            openButton?.title = title
-            openButton?.image = NSImage(systemSymbolName:visible ? "xmark" : "rectangle",accessibilityDescription:tip)
-            openButton?.imagePosition = .imageLeading
-            openButton?.toolTip = tip
-            prepare.title = visible ? "Закрыть холст" : "Открыть холст"
+            if openButton?.title != title {
+                openButton?.title = title
+                openButton?.image = NSImage(systemSymbolName:visible ? "xmark" : "rectangle",accessibilityDescription:tip)
+                openButton?.imagePosition = .imageLeading
+                openButton?.toolTip = tip
+            }
+            let prepareTitle = visible ? "Закрыть холст" : "Открыть холст"
+            if prepare.title != prepareTitle { prepare.title = prepareTitle }
             prepare.isEnabled = !busy && (!recording || visible)
         }
     }
@@ -782,11 +818,15 @@ final class App: NSObject, NSApplicationDelegate, NSWindowDelegate, NSPopoverDel
             v.setContentHuggingPriority(.defaultLow,for:.horizontal)
             return v
         }
-        func slider(_ value:Double,_ min:Double,_ max:Double,_ action:Selector,_ tip:String,_ w:CGFloat = 70) -> NSSlider {
+        var sliderWidths:[NSLayoutConstraint] = []
+        func slider(_ value:Double,_ min:Double,_ max:Double,_ action:Selector,_ tip:String,_ w:CGFloat) -> NSSlider {
             let s = NSSlider(value:value,minValue:min,maxValue:max,target:self,action:action)
             s.controlSize = .large; s.isContinuous = true; s.toolTip = tip
-            s.widthAnchor.constraint(equalToConstant:w).isActive = true
-            s.heightAnchor.constraint(equalToConstant:ToolbarStyle.height).isActive = true; return s
+            let width = s.widthAnchor.constraint(equalToConstant:w)
+            width.isActive = true
+            sliderWidths.append(width)
+            s.heightAnchor.constraint(equalToConstant:24).isActive = true
+            return s
         }
         let labels = ["Чернила","Ластик","Курсор"]
         let tools = NSSegmentedControl(labels:labels,trackingMode:.selectOne,target:self,action:#selector(toolChanged(_:)))
@@ -816,32 +856,35 @@ final class App: NSObject, NSApplicationDelegate, NSWindowDelegate, NSPopoverDel
         let preview = InkColorPreview(frame:.zero); colorPreview = preview
         preview.widthAnchor.constraint(equalToConstant:ToolbarStyle.height).isActive = true; preview.heightAnchor.constraint(equalToConstant:ToolbarStyle.height).isActive = true
         preview.toolTip = "Текущий цвет чернил"
-        let sliderWidth: CGFloat = 66
-        let valueWidth: CGFloat = 58
+        let sliderWidth: CGFloat = 132
         func sliderValue(_ text:String) -> NSTextField {
             let value = label(text)
-            value.font = .monospacedDigitSystemFont(ofSize:11,weight:.medium)
+            value.font = .monospacedDigitSystemFont(ofSize:11,weight:.semibold)
+            value.textColor = .labelColor
             value.alignment = .right
-            value.widthAnchor.constraint(equalToConstant:valueWidth).isActive = true
             return value
         }
         func parameter(_ title:String,_ control:NSSlider,_ value:NSTextField) -> NSStackView {
             let name = label(title)
-            name.alignment = .left
-            name.widthAnchor.constraint(equalToConstant:54).isActive = true
-            let stack = row([name,control,value])
-            stack.spacing = 4
+            if control === glowSlider { effectTitle = name }
+            let header = row([name,space(),value])
+            header.spacing = 4
+            let stack = NSStackView(views:[header,control])
+            stack.orientation = .vertical
+            stack.alignment = .leading
+            stack.spacing = 1
+            header.widthAnchor.constraint(equalTo:control.widthAnchor).isActive = true
             stack.setContentHuggingPriority(.required,for:.horizontal)
             stack.setContentCompressionResistancePriority(.required,for:.horizontal)
             return stack
         }
         let opacity = slider(100,5,100,#selector(opacityChanged(_:)),"Непрозрачность",sliderWidth); opacitySlider = opacity
         let opacityValue = sliderValue("100%"); opacityLabel = opacityValue
-        let glow = slider(Double(glowIntensity)*100,0,100,#selector(glowChanged(_:)),"Свечение чернил: 0% — без ореола, 100% — усиленный ореол",sliderWidth)
+        let glow = slider(Double(glowIntensity)*100,0,100,#selector(glowChanged(_:)),"Интенсивность эффекта",sliderWidth)
         glowSlider = glow
         let glowValue = sliderValue(String(format:"%.0f%%",Double(glowIntensity)*100))
         glowLabel = glowValue
-        glow.isEnabled = currentTool == .inkBrush
+        glow.isEnabled = currentTool != .cursor
         let undoButton = button("","arrow.uturn.backward",#selector(undo),"Отмена (⌘Z)")
         let redoButton = button("","arrow.uturn.forward",#selector(redo),"Повтор")
         let clearButton = button("Очистить","trash",#selector(clear),"Очистить холст / слой рисунка")
@@ -877,7 +920,7 @@ final class App: NSObject, NSApplicationDelegate, NSWindowDelegate, NSPopoverDel
             parameter("Свечение",glow,glowValue),
             pressure
         ])
-        adjustments.spacing = 8
+        adjustments.spacing = 16
         openButton = nil
         closeCanvasButton = nil
         clearCanvasButton = clearButton
@@ -914,27 +957,45 @@ final class App: NSObject, NSApplicationDelegate, NSWindowDelegate, NSPopoverDel
             boardControls += [clearButton,close]
         }
         let canvasControls = group(isBoard ? "Холст" : (isFullScreenMode ? "Экран" : "Область"),boardControls)
-        // Keep all canvas controls in one contiguous group at every width.
-        // On small displays use a third row rather than compressing controls.
+        // Put canvas controls beside the palette and recording controls.
+        // Reserve a complete row for three equal-length brush sliders.
         func requiredWidth(_ groups:[NSView]) -> CGFloat {
             groups.reduce(CGFloat(0)) { $0 + $1.fittingSize.width } +
                 CGFloat(max(0,groups.count-1))*ToolbarStyle.gap+20
         }
-        let top = [toolGroup,palette,actions]
-        let bottom = [adjustments,canvasControls]
-        let twoRows = max(requiredWidth(top),requiredWidth(bottom)) <= available
-        var lines:[NSStackView]
-        if twoRows {
-            lines = [row([toolGroup,palette,space(),actions]),row([adjustments,space(),canvasControls])]
-        } else if requiredWidth([toolGroup,palette]) <= available {
-            lines = [row([toolGroup,palette,space()]),row([adjustments,space(),actions]),row([canvasControls,space()])]
+        let topWidth = requiredWidth([toolGroup,palette,canvasControls,actions])+ToolbarStyle.gap
+        let shortTopWidth = requiredWidth([toolGroup,palette,actions])+ToolbarStyle.gap
+        var lines:[NSStackView] = []
+        var controlsWidth: CGFloat
+        if topWidth <= available {
+            lines.append(row([toolGroup,palette,canvasControls,space(),actions]))
+            controlsWidth = topWidth
+        } else if shortTopWidth <= available {
+            lines.append(row([toolGroup,palette,space(),actions]))
+            lines.append(row([canvasControls,space()]))
+            controlsWidth = max(shortTopWidth,requiredWidth([canvasControls])+ToolbarStyle.gap)
         } else {
-            lines = [row([toolGroup,space(),actions]),row([palette,space()]),row([adjustments,space()]),row([canvasControls,space()])]
+            lines.append(row([toolGroup,space(),actions]))
+            if requiredWidth([palette,canvasControls])+ToolbarStyle.gap <= available {
+                lines.append(row([palette,space(),canvasControls]))
+                controlsWidth = max(requiredWidth([toolGroup,actions])+ToolbarStyle.gap,
+                                    requiredWidth([palette,canvasControls])+ToolbarStyle.gap)
+            } else {
+                lines.append(row([palette,space()]))
+                lines.append(row([canvasControls,space()]))
+                controlsWidth = max(requiredWidth([toolGroup,actions])+ToolbarStyle.gap,
+                                    requiredWidth([palette]),requiredWidth([canvasControls]))
+            }
         }
+        let adjustmentWidth = requiredWidth([adjustments])+ToolbarStyle.gap
+        let targetWidth = min(available,max(860,controlsWidth,adjustmentWidth))
+        let expandedWidth = sliderWidth+max(0,floor((targetWidth-adjustmentWidth)/3))
+        for constraint in sliderWidths { constraint.constant = expandedWidth }
+        lines.append(row([adjustments,space()]))
         let stack = NSStackView(views:lines)
         stack.orientation = .vertical; stack.alignment = .leading; stack.spacing = 5
         stack.translatesAutoresizingMaskIntoConstraints = false
-        let minimum = ceil(max(0,stack.fittingSize.width)+20)
+        let minimum = ceil(max(targetWidth,stack.fittingSize.width+20))
         let w = min(available,minimum)
         let contentHeight = ceil(stack.fittingSize.height+16)
         let h = contentHeight+(minimum > w ? 14 : 0)
@@ -961,15 +1022,32 @@ final class App: NSObject, NSApplicationDelegate, NSWindowDelegate, NSPopoverDel
         guard !isBoard else { return }
         closeSettings(); chooseTool(.cursor); canvas?.orderOut(nil); toolbar?.orderOut(nil)
     }
+    private func syncToolSettingsControls() {
+        let drawing = currentTool != .cursor
+        let erasing = currentTool == .eraser
+        brushWidthSlider?.isEnabled = drawing
+        brushWidthSlider?.doubleValue = Double(thickness)
+        brushLabel?.stringValue = strokeWidthText()
+        opacitySlider?.isEnabled = drawing && !editingPaper
+        opacitySlider?.doubleValue = Double(selectedSettings.opacity)*100
+        opacityLabel?.stringValue = String(format:"%.0f%%",Double(selectedSettings.opacity)*100)
+        glowSlider?.isEnabled = drawing
+        glowSlider?.doubleValue = Double(glowIntensity)*100
+        glowLabel?.stringValue = String(format:"%.0f%%",Double(glowIntensity)*100)
+        effectTitle?.stringValue = erasing ? "Мягкость" : "Свечение"
+        glowSlider?.toolTip = erasing ? "Мягкость края ластика" : "Интенсивность свечения чернил"
+        pressureToggle?.isEnabled = currentTool == .inkBrush
+    }
     private func chooseTool(_ tool: DrawingTool) {
         if resizeMode { finishResize() }
-        currentTool = tool; ink?.tool = tool
+        currentTool = tool
+        ink?.configureTool(tool,diameter:thickness)
         setPaletteTarget(paper:false)
-        glowSlider?.isEnabled = tool == .inkBrush
-        toolControl?.selectedSegment = tool.rawValue
-        brushLabel?.stringValue = strokeWidthText()
-        canvas?.ignoresMouseEvents = !isBoard && tool == .cursor
-        if !isBoard && tool != .cursor { canvas?.orderFrontRegardless() }
+        syncToolSettingsControls()
+        if toolControl?.selectedSegment != tool.rawValue { toolControl?.selectedSegment = tool.rawValue }
+        let ignore = !isBoard && tool == .cursor
+        if canvas?.ignoresMouseEvents != ignore { canvas?.ignoresMouseEvents = ignore }
+        if !isBoard && tool != .cursor && canvas?.isVisible != true { canvas?.orderFrontRegardless() }
         syncCanvasControls()
         ink?.updateCursorUnderPointer()
     }
@@ -990,17 +1068,25 @@ final class App: NSObject, NSApplicationDelegate, NSWindowDelegate, NSPopoverDel
         chooseTool(selected)
         if selected != .cursor {
             // Drawing tools deliberately take keyboard focus when chosen.
-            NSApp.activate(ignoringOtherApps:true)
-            canvas?.makeKey()
-            if let ink = ink { canvas?.makeFirstResponder(ink) }
+            if !NSApp.isActive { NSApp.activate(ignoringOtherApps:true) }
+            if let canvas = canvas,canvas.isVisible {
+                if !canvas.isKeyWindow { canvas.makeKey() }
+                if let ink = ink,canvas.firstResponder !== ink { canvas.makeFirstResponder(ink) }
+            }
             ink?.updateCursorUnderPointer()
         }
     }
     @objc func glowChanged(_ sender: NSSlider) {
+        guard currentTool != .cursor else { return }
         glowIntensity = CGFloat(max(0,min(100,sender.doubleValue))/100)
-        ink?.glowIntensity = glowIntensity
+        if currentTool == .eraser {
+            ink?.eraserSoftness = eraserSettings.effect
+            defaults.set(Double(eraserSettings.effect),forKey:"eraserSoftness")
+        } else {
+            ink?.glowIntensity = brushSettings.effect
+            defaults.set(Double(brushSettings.effect),forKey:"glowIntensity")
+        }
         glowLabel?.stringValue = String(format:"%.0f%%",Double(glowIntensity)*100)
-        defaults.set(Double(glowIntensity),forKey:"glowIntensity")
     }
     @objc func pressureChanged(_ sender: NSButton) {
         pressureEnabled = sender.state == .on
@@ -1013,10 +1099,11 @@ final class App: NSObject, NSApplicationDelegate, NSWindowDelegate, NSPopoverDel
         return String(format:"%.1f пт",diameter)
     }
     private func setBrushWidth(_ value: CGFloat) {
+        guard currentTool != .cursor else { return }
         thickness = DrawingTool.clampedDiameter(value)
         brushWidthSlider?.doubleValue = Double(thickness)
-        ink?.thickness = thickness
-        defaults.set(Double(thickness),forKey:"thickness")
+        ink?.configureTool(currentTool,diameter:thickness)
+        defaults.set(Double(thickness),forKey:currentTool == .eraser ? "eraserDiameter" : "brushDiameter")
         brushLabel?.stringValue = strokeWidthText()
         ink?.updateCursorUnderPointer()
     }
