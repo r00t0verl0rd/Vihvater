@@ -1,11 +1,7 @@
 import AppKit
 import CoreGraphics
 
-enum DrawingTool: Int {
-    case pen, inkBrush, marker, eraser, cursor
-    case line, arrow, rectangle, ellipse, text, badge, mosaic
-    var isAnnotation: Bool { rawValue >= DrawingTool.line.rawValue }
-}
+enum DrawingTool: Int { case inkBrush, marker, eraser, cursor }
 
 final class InkView: NSView {
     private struct Sample {
@@ -20,10 +16,6 @@ final class InkView: NSView {
         let pressureAllowed: Bool
         var sensitivity: CGFloat = 0.5
         var trail: CGFloat = 0.45
-        var annotationText = ""
-        var annotationOrigin = CGPoint.zero
-        var annotationEnd = CGPoint.zero
-        var textRect = CGRect.null
         var usesPressure = false
         var samples: [Sample] = []
         var committed = CGMutablePath()
@@ -36,7 +28,7 @@ final class InkView: NSView {
         var pressure: CGFloat = 0.5
         var speed: CGFloat = 0
         var bounds: CGRect {
-            let b = committedBounds.union(tailBounds).union(textRect)
+            let b = committedBounds.union(tailBounds)
             return tool == .inkBrush ? b.insetBy(dx:-width*0.8-4,dy:-width*0.8-4) : b
         }
         init(color: NSColor, width: CGFloat, tool: DrawingTool,
@@ -46,11 +38,10 @@ final class InkView: NSView {
         }
     }
     var ink = NSColor.systemBlue
-    var thickness: CGFloat = 4
+    var thickness: CGFloat = 4 { didSet { refreshDrawingCursor() } }
     var pressureEnabled = true
     var pressureSensitivity: CGFloat = 0.5
     var brushTrail: CGFloat = 0.45
-    var annotationText = "Текст"
     var allowWindowDrag = false { didSet {
         if !allowWindowDrag { optionGeometry = false; geometryStart = nil; needsDisplay = true; window?.invalidateCursorRects(for:self) }
     } }
@@ -78,7 +69,10 @@ final class InkView: NSView {
     }
     override func resetCursorRects() {
         super.resetCursorRects()
-        guard geometryVisible else { return }
+        guard geometryVisible else {
+            addCursorRect(bounds,cursor:drawingCursor())
+            return
+        }
         addCursorRect(bounds,cursor:.openHand)
         addCursorRect(CGRect(x:0,y:0,width:grip,height:bounds.height),cursor:.resizeLeftRight)
         addCursorRect(CGRect(x:bounds.width-grip,y:0,width:grip,height:bounds.height),cursor:.resizeLeftRight)
@@ -89,6 +83,49 @@ final class InkView: NSView {
                 addCursorRect(CGRect(x:x,y:y,width:grip,height:grip),cursor:.crosshair)
             }
         }
+    }
+    private var cachedCursor: NSCursor?
+    private func refreshDrawingCursor() {
+        cachedCursor = nil
+        window?.invalidateCursorRects(for:self)
+    }
+    private func drawingCursor() -> NSCursor {
+        if tool == .cursor { return .arrow }
+        if let cachedCursor = cachedCursor { return cachedCursor }
+        // The circle represents the nominal brush diameter, in logical points.
+        // Keep a minimum visible crosshair for very thin lines.
+        let diameter = max(3,min(96,thickness*(tool == .inkBrush ? 1 : 4)))
+        let side = ceil(max(24,diameter+10))
+        let center = CGPoint(x:side/2,y:side/2)
+        let selectedTool = tool
+        let image = NSImage(size:CGSize(width:side,height:side),flipped:false) { _ in
+            let circle = NSBezierPath(ovalIn:CGRect(x:center.x-diameter/2,y:center.y-diameter/2,width:diameter,height:diameter))
+            NSColor.black.setStroke(); circle.lineWidth = 2.5; circle.stroke()
+            NSColor.white.setStroke(); circle.lineWidth = 1; circle.stroke()
+            let detail = NSBezierPath()
+            if selectedTool == .eraser {
+                let d = min(5,diameter*0.3)
+                detail.move(to:CGPoint(x:center.x-d,y:center.y-d))
+                detail.line(to:CGPoint(x:center.x+d,y:center.y+d))
+                detail.move(to:CGPoint(x:center.x-d,y:center.y+d))
+                detail.line(to:CGPoint(x:center.x+d,y:center.y-d))
+            } else if selectedTool == .marker {
+                let d = min(5,diameter*0.35)
+                detail.move(to:CGPoint(x:center.x-d,y:center.y))
+                detail.line(to:CGPoint(x:center.x+d,y:center.y))
+            } else {
+                detail.move(to:CGPoint(x:center.x-3,y:center.y))
+                detail.line(to:CGPoint(x:center.x+3,y:center.y))
+                detail.move(to:CGPoint(x:center.x,y:center.y-3))
+                detail.line(to:CGPoint(x:center.x,y:center.y+3))
+            }
+            NSColor.black.setStroke(); detail.lineWidth = 3; detail.stroke()
+            NSColor.white.setStroke(); detail.lineWidth = 1; detail.stroke()
+            return true
+        }
+        let cursor = NSCursor(image:image,hotSpot:center)
+        cachedCursor = cursor
+        return cursor
     }
     private func drawGeometryHandles() {
         let border = bounds.insetBy(dx:2,dy:2)
@@ -130,7 +167,7 @@ final class InkView: NSView {
         if next != window.frame { window.setFrame(next,display:true); needsDisplay = true; onGeometryChange?() }
     }
     var smoothing: CGFloat = 0.65
-    var tool: DrawingTool = .pen
+    var tool: DrawingTool = .inkBrush { didSet { refreshDrawingCursor() } }
     var paper: NSColor? = NSColor(srgbRed: 0.11, green: 0.11, blue: 0.12, alpha: 1) { didSet { needsDisplay = true } }
     private var strokes: [Stroke] = []
     private var undone: [Stroke] = []
@@ -164,19 +201,13 @@ final class InkView: NSView {
         }
         // Fill all overlapping ribbons in one nonzero-winding operation.
         // Opacity is applied once, not once for every input sample.
-        if stroke.tool.isAnnotation {
-            drawAnnotation(stroke,ctx)
-        } else {
-            if stroke.tool == .inkBrush && stroke.trail > 0.01 {
-                // A zero-offset soft shadow follows the filled silhouette.
-                // No internal ribbon edges, timer or full-screen filter.
-                let strength = stroke.trail
-                ctx.setShadow(offset:.zero,blur:max(0.5,stroke.width*0.65*strength),
-                    color:stroke.color.withAlphaComponent(stroke.color.alphaComponent*0.62*strength).cgColor)
-            }
-            ctx.addPath(stroke.committed); ctx.addPath(stroke.tail)
-            ctx.fillPath(using:.winding)
+        if stroke.tool == .inkBrush && stroke.trail > 0.01 {
+            let strength = stroke.trail
+            ctx.setShadow(offset:.zero,blur:max(0.5,stroke.width*0.65*strength),
+                color:stroke.color.withAlphaComponent(stroke.color.alphaComponent*0.62*strength).cgColor)
         }
+        ctx.addPath(stroke.committed); ctx.addPath(stroke.tail)
+        ctx.fillPath(using:.winding)
         ctx.restoreGState()
     }
 
@@ -294,87 +325,6 @@ final class InkView: NSView {
         invalidate(stroke.tool == .inkBrush ? changed.insetBy(dx:-stroke.width-4,dy:-stroke.width-4) : changed)
     }
 
-    private func annotationRect(_ stroke: Stroke) -> CGRect {
-        let a = stroke.annotationOrigin,b = stroke.annotationEnd
-        return CGRect(x:min(a.x,b.x),y:min(a.y,b.y),width:abs(b.x-a.x),height:abs(b.y-a.y))
-    }
-    private func annotationAttrs(_ stroke: Stroke) -> [NSAttributedString.Key:Any] {
-        let font = NSFont.systemFont(ofSize:max(15,stroke.width*4),weight:.semibold)
-        return [.font:font,.foregroundColor:stroke.color]
-    }
-    private func updateAnnotation(_ stroke: Stroke, to end: CGPoint) {
-        let old = stroke.bounds
-        stroke.annotationEnd = end
-        let a = stroke.annotationOrigin, b = end
-        let path = CGMutablePath()
-        stroke.textRect = .null
-        switch stroke.tool {
-        case .rectangle:
-            path.addRoundedRect(in:annotationRect(stroke),cornerWidth:4,cornerHeight:4)
-        case .ellipse:
-            path.addEllipse(in:annotationRect(stroke))
-        case .line,.arrow:
-            path.move(to:a); path.addLine(to:b)
-            if stroke.tool == .arrow {
-                let d = distance(a,b)
-                if d > 1 {
-                    let u = unit(a,b), n = CGPoint(x:-u.y,y:u.x)
-                    let length = min(d*0.7,max(12,stroke.width*4))
-                    let side = length*0.48
-                    let base = CGPoint(x:b.x-u.x*length,y:b.y-u.y*length)
-                    path.move(to:CGPoint(x:base.x+n.x*side,y:base.y+n.y*side)); path.addLine(to:b)
-                    path.addLine(to:CGPoint(x:base.x-n.x*side,y:base.y-n.y*side))
-                }
-            }
-        case .text:
-            let size = (stroke.annotationText as NSString).size(withAttributes:annotationAttrs(stroke))
-            stroke.textRect = CGRect(origin:a,size:size).insetBy(dx:-2,dy:-2)
-        case .badge:
-            let r = max(14,stroke.width*3)
-            stroke.textRect = CGRect(x:a.x-r,y:a.y-r,width:2*r,height:2*r)
-        case .mosaic:
-            stroke.textRect = annotationRect(stroke)
-        default: break
-        }
-        stroke.tail = CGMutablePath()
-        if !path.isEmpty {
-            let outline = path.copy(strokingWithWidth:stroke.width,lineCap:.round,lineJoin:.round,miterLimit:2)
-            stroke.tail.addPath(outline)
-        }
-        stroke.tailBounds = stroke.tail.isEmpty ? .null : stroke.tail.boundingBoxOfPath
-        invalidate(old.union(stroke.bounds))
-    }
-    private func drawAnnotation(_ stroke: Stroke,_ ctx: CGContext) {
-        switch stroke.tool {
-        case .text:
-            (stroke.annotationText as NSString).draw(at:stroke.annotationOrigin,withAttributes:annotationAttrs(stroke))
-        case .badge:
-            ctx.setFillColor(stroke.color.cgColor); ctx.fillEllipse(in:stroke.textRect)
-            let text = stroke.annotationText as NSString
-            let attrs: [NSAttributedString.Key:Any] = [.font:NSFont.boldSystemFont(ofSize:stroke.textRect.height*0.53),.foregroundColor:NSColor.white]
-            let size = text.size(withAttributes:attrs)
-            text.draw(at:CGPoint(x:stroke.textRect.midX-size.width/2,y:stroke.textRect.midY-size.height/2),withAttributes:attrs)
-        case .mosaic:
-            // Opaque mosaic-style mask, deliberately independent of captured
-            // pixels; unlike a blur, underlying text is not recoverable visually.
-            let r = stroke.textRect
-            guard !r.isEmpty else { return }
-            ctx.saveGState(); ctx.clip(to:r)
-            ctx.setFillColor(NSColor(white:0.23,alpha:1).cgColor); ctx.fill(r)
-            let step: CGFloat = max(12,ceil(max(r.width,r.height)/70))
-            let cols = Int(ceil(r.width/step)), rows = Int(ceil(r.height/step))
-            for y in 0..<rows { for x in 0..<cols {
-                let shade = CGFloat((x*13+y*7+x*y*3)%5)*0.07+0.19
-                ctx.setFillColor(NSColor(white:shade,alpha:1).cgColor)
-                ctx.fill(CGRect(x:r.minX+CGFloat(x)*step,y:r.minY+CGFloat(y)*step,width:step,height:step))
-            }}
-            ctx.restoreGState()
-        default:
-            ctx.setFillColor(stroke.color.cgColor)
-            ctx.addPath(stroke.tail); ctx.fillPath()
-        }
-    }
-
     override func mouseDown(with event: NSEvent) {
         if (editingGeometry || (allowWindowDrag && event.modifierFlags.contains(.option))),
            let window = window, let screen = window.screen {
@@ -388,13 +338,8 @@ final class InkView: NSView {
         let p = convert(event.locationInWindow,from:nil)
         let color = tool == .marker ? ink.withAlphaComponent(ink.alphaComponent*0.35) : ink
         let stroke = Stroke(color:color,width:thickness*(tool == .marker || tool == .eraser ? 4 : 1),
-                            tool:tool,smoothing:max(0,min(1,smoothing)),pressureAllowed:(tool == .pen || tool == .inkBrush) && pressureEnabled)
+                            tool:tool,smoothing:max(0,min(1,smoothing)),pressureAllowed:tool == .inkBrush && pressureEnabled)
         stroke.sensitivity = pressureSensitivity; stroke.trail = brushTrail
-        if tool.isAnnotation {
-            stroke.annotationOrigin = p
-            stroke.annotationText = tool == .badge ? String(strokes.filter { $0.tool == .badge }.count+1) : annotationText
-            active = stroke; updateAnnotation(stroke,to:p); return
-        }
         if stroke.pressureAllowed, let pressure = tabletPressure(event) {
             stroke.usesPressure = true; stroke.pressure = pressure
         }
@@ -451,16 +396,11 @@ final class InkView: NSView {
     override func mouseDragged(with event: NSEvent) {
         if geometryStart != nil { changeGeometry(); return }
         guard let stroke = active else { return }
-        if stroke.tool.isAnnotation { updateAnnotation(stroke,to:convert(event.locationInWindow,from:nil)); return }
         append(event,to:stroke,finishing:false)
     }
     override func mouseUp(with event: NSEvent) {
         if geometryStart != nil { changeGeometry(); geometryStart = nil; optionGeometry = allowWindowDrag && event.modifierFlags.contains(.option); needsDisplay = true; onGeometryEnd?(); return }
         guard let stroke = active else { return }
-        if stroke.tool.isAnnotation {
-            updateAnnotation(stroke,to:convert(event.locationInWindow,from:nil))
-            strokes.append(stroke); active = nil; undone.removeAll(); return
-        }
         append(event,to:stroke,finishing:true)
         // Completed paths are retained for undo, not the input samples.
         if !stroke.tail.isEmpty {

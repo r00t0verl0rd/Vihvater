@@ -47,11 +47,8 @@ final class App: NSObject, NSApplicationDelegate, NSWindowDelegate, NSPopoverDel
     private var boardInk = NSColor.white
     private var overlayInk = NSColor.systemBlue
     private var toolControl: NSSegmentedControl?
-    private var annotationMenu: NSPopUpButton?
-    private var annotationInput: NSTextField?
     private var brushSensitivity: CGFloat = 0.5
     private var brushTrail: CGFloat = 0.45
-    private var annotationText = "Текст"
     private var brushOptionsPanel: NSPanel?
     private var paperWell: NSColorWell?
     private var sizeMenu: NSPopUpButton?
@@ -328,7 +325,6 @@ final class App: NSObject, NSApplicationDelegate, NSWindowDelegate, NSPopoverDel
         ink = nil; region = nil
         boardSizeLabel = nil; resizeButton = nil; brushLabel = nil; smoothLabel = nil
         hueStrip = nil; colorField = nil; colorPreview = nil; opacitySlider = nil; opacityLabel = nil
-        annotationMenu = nil; annotationInput = nil
     }
     private func hideCanvas() {
         finishResize()
@@ -441,7 +437,7 @@ final class App: NSObject, NSApplicationDelegate, NSWindowDelegate, NSPopoverDel
             view.onGeometryEnd = { [weak self] in self?.rememberBoardSize() }
         }
         view.pressureEnabled = pressureEnabled
-        view.pressureSensitivity = brushSensitivity; view.brushTrail = brushTrail; view.annotationText = annotationText
+        view.pressureSensitivity = brushSensitivity; view.brushTrail = brushTrail
         view.tool = board ? .inkBrush : .cursor; currentTool = view.tool
         p.contentView = view
         ink = view; canvas = p
@@ -509,9 +505,6 @@ final class App: NSObject, NSApplicationDelegate, NSWindowDelegate, NSPopoverDel
     @objc func opacityChanged(_ sender: NSSlider) {
         setInkColor(currentColor.withAlphaComponent(CGFloat(sender.doubleValue/100)))
     }
-    @objc func redInk() { setInkColor(NSColor.systemRed.withAlphaComponent(currentColor.alphaComponent)) }
-    @objc func yellowInk() { setInkColor(NSColor.systemYellow.withAlphaComponent(currentColor.alphaComponent)) }
-    @objc func blueInk() { setInkColor(NSColor.systemBlue.withAlphaComponent(currentColor.alphaComponent)) }
     private func setPaper(_ color: NSColor) {
         guard isBoard, let rgb = color.usingColorSpace(.sRGB) else { return }
         let opaque = rgb.withAlphaComponent(1)
@@ -521,8 +514,6 @@ final class App: NSObject, NSApplicationDelegate, NSWindowDelegate, NSPopoverDel
         defaults.set([Double(rgb.redComponent), Double(rgb.greenComponent), Double(rgb.blueComponent)], forKey: "boardPaper")
     }
     @objc func paperChanged(_ sender: NSColorWell) { setPaper(sender.color) }
-    @objc func darkBackground() { setPaper(NSColor(srgbRed: 0.11,green: 0.11,blue: 0.12,alpha: 1)) }
-    @objc func lightBackground() { setPaper(.white) }
     private func updateBoardSizeLabel() {
         guard let view = ink, isBoard else { boardSizeLabel?.stringValue = "Холст закрыт"; return }
         let size = view.bounds.size
@@ -555,19 +546,20 @@ final class App: NSObject, NSApplicationDelegate, NSWindowDelegate, NSPopoverDel
         guard selection > 0, isBoard,!recording,!busy else { return }
         if canvas == nil { prepareCanvas() }
         guard let canvas = canvas, let screen = selectedScreen else { return }
-        if selection == 5 {
+        if selection == 4 {
             if !resizeMode { toggleBoardResize() }
             return
         }
         finishResize()
-        let display = screen.frame
-        if selection == 4 {
-            canvas.setFrame(display, display: true)
-        } else {
-            let ratio: CGFloat = selection == 1 ? 16.0/9.0 : (selection == 2 ? 4.0/3.0 : 1)
-            let w = min(display.width,display.height*ratio), h = w/ratio
-            canvas.setFrame(CGRect(x: display.midX-w/2,y: display.midY-h/2,width:w,height:h),display:true)
-        }
+        let visible = screen.visibleFrame
+        // Reserve room below the floating toolbar, then fit a comfortable
+        // preset at 80% of that workspace while preserving aspect ratio.
+        let top = min(visible.maxY,toolbar?.frame.minY ?? visible.maxY)-12
+        let workspace = CGRect(x:visible.minX,y:visible.minY,width:visible.width,
+                               height:max(160,top-visible.minY))
+        let ratio: CGFloat = selection == 1 ? 16.0/9.0 : (selection == 2 ? 4.0/3.0 : 1)
+        let w = min(workspace.width*0.8,workspace.height*0.8*ratio), h = w/ratio
+        canvas.setFrame(CGRect(x:workspace.midX-w/2,y:workspace.midY-h/2,width:w,height:h),display:true)
         canvas.makeKeyAndOrderFront(nil)
         toolbar?.orderFrontRegardless()
         rememberBoardSize()
@@ -576,8 +568,8 @@ final class App: NSObject, NSApplicationDelegate, NSWindowDelegate, NSPopoverDel
     func createToolbar(screen: NSScreen) {
         // Two horizontal rows on ordinary displays; wrap groups on narrow screens.
         let available = screen.visibleFrame.width-16
-        let compact = available < 1180
-        let w = min(1320,available)
+        let compact = available < 1050
+        let w = min(1180,available)
         let h: CGFloat = compact ? 139 : 96
         let p = KeyPanel(contentRect: CGRect(x:screen.visibleFrame.midX-w/2,y:screen.visibleFrame.maxY-h-24,width:w,height:h),
                          styleMask:[.titled,.closable,.utilityWindow,.nonactivatingPanel],backing:.buffered,defer:false)
@@ -608,30 +600,16 @@ final class App: NSObject, NSApplicationDelegate, NSWindowDelegate, NSPopoverDel
             s.controlSize = .large; s.isContinuous = true; s.toolTip = tip
             s.widthAnchor.constraint(equalToConstant:w).isActive = true; return s
         }
-        let labels = ["Перо","Чернила","Маркер","Ластик","Курсор"]
+        let labels = ["Чернила","Маркер","Ластик","Курсор"]
         let tools = NSSegmentedControl(labels:labels,trackingMode:.selectOne,target:self,action:#selector(toolChanged(_:)))
         tools.controlSize = .large; tools.segmentStyle = .rounded
-        for (i,symbol) in ["pencil","paintbrush.pointed.fill","highlighter","eraser","cursorarrow"].enumerated() {
+        for (i,symbol) in ["paintbrush.pointed.fill","highlighter","eraser","cursorarrow"].enumerated() {
             if let image = NSImage(systemSymbolName:symbol,accessibilityDescription:labels[i]) {
                 tools.setImage(image,forSegment:i); tools.setLabel("",forSegment:i)
             }
             tools.setToolTip(labels[i],forSegment:i); tools.setWidth(38,forSegment:i)
         }
-        tools.selectedSegment = currentTool.isAnnotation ? -1 : currentTool.rawValue; toolControl = tools
-        let annotations = NSPopUpButton(); annotations.controlSize = .large
-        annotations.addItem(withTitle:"Фигуры")
-        for (name,tool) in [("Линия",DrawingTool.line),("Стрелка",.arrow),("Прямоугольник",.rectangle),
-                            ("Эллипс",.ellipse),("Текст",.text),("Нумерация",.badge),("Мозаика (маска)",.mosaic)] {
-            annotations.addItem(withTitle:name); annotations.lastItem?.tag = tool.rawValue
-        }
-        annotations.target = self; annotations.action = #selector(annotationChanged(_:)); annotationMenu = annotations
-        if currentTool.isAnnotation { annotations.selectItem(withTag:currentTool.rawValue) }
-        let textInput = NSTextField(string:annotationText)
-        textInput.placeholderString = "Текст надписи"; textInput.target = self; textInput.action = #selector(annotationTextChanged(_:))
-        textInput.cell?.sendsActionOnEndEditing = true
-        textInput.widthAnchor.constraint(equalToConstant:110).isActive = true
-        annotationInput = textInput
-        textInput.isHidden = currentTool != .text
+        tools.selectedSegment = currentTool.rawValue; toolControl = tools
         let strip = HueStrip(frame:.zero); hueStrip = strip
         strip.widthAnchor.constraint(equalToConstant:100).isActive = true
         strip.heightAnchor.constraint(equalToConstant:32).isActive = true
@@ -646,20 +624,15 @@ final class App: NSObject, NSApplicationDelegate, NSWindowDelegate, NSPopoverDel
         }
         let preview = InkColorPreview(frame:.zero); colorPreview = preview
         preview.widthAnchor.constraint(equalToConstant:28).isActive = true; preview.heightAnchor.constraint(equalToConstant:30).isActive = true
-        let black = button("","circle.fill",#selector(blackInk),"Чёрный"); black.contentTintColor = .black
-        let white = button("","circle.fill",#selector(whiteInk),"Белый"); white.contentTintColor = .white
         let opacity = slider(100,5,100,#selector(opacityChanged(_:)),"Непрозрачность",65); opacitySlider = opacity
         let opacityValue = label("100%"); opacityValue.widthAnchor.constraint(equalToConstant:32).isActive = true; opacityLabel = opacityValue
         let undoButton = button("","arrow.uturn.backward",#selector(undo),"Отмена (⌘Z)")
         let redoButton = button("","arrow.uturn.forward",#selector(redo),"Повтор")
-        let clearButton = button("","trash",#selector(clear),"Очистить")
+        let clearButton = button("Очистить","trash",#selector(clear),"Очистить холст / слой рисунка")
         let config = button("","gearshape",#selector(showSettings),"Настройки записи"); settingsButton = config
         let record = button(recording ? "Стоп" : "Запись",recording ? "stop.circle.fill" : "record.circle",#selector(toggleRecord))
         record.contentTintColor = .systemRed; recordButton = record
-        let presets = NSPopUpButton(); presets.controlSize = .large
-        presets.addItems(withTitles:["Цвета","Красный","Жёлтый","Синий","Тёмный фон","Светлый фон"])
-        presets.target = self; presets.action = #selector(presetChanged(_:))
-        let primary = row([tools,annotations,textInput,strip,field,preview,black,white,presets])
+        let primary = row([tools,strip,field,preview])
         let actions = row([undoButton,redoButton,clearButton,config,record])
         let width = slider(Double(thickness),1,24,#selector(widthChanged(_:)),"Толщина",72)
         let widthValue = label(String(format:"%.0f пт",Double(thickness))); widthValue.widthAnchor.constraint(equalToConstant:37).isActive = true; brushLabel = widthValue
@@ -678,7 +651,7 @@ final class App: NSObject, NSApplicationDelegate, NSWindowDelegate, NSPopoverDel
             well.action = #selector(paperChanged(_:)); well.toolTip = "Цвет фона"
             well.widthAnchor.constraint(equalToConstant:34).isActive = true; well.heightAnchor.constraint(equalToConstant:30).isActive = true; paperWell = well
             let sizes = NSPopUpButton(); sizes.controlSize = .large
-            sizes.addItems(withTitles:["Формат","16:9","4:3","1:1","Весь монитор","Свободный размер"])
+            sizes.addItems(withTitles:["Формат","16:9","4:3","1:1","Свободный размер"])
             sizes.target = self; sizes.action = #selector(sizeChanged(_:)); sizeMenu = sizes
             let resize = button("Размер","arrow.up.left.and.arrow.down.right",#selector(toggleBoardResize),"Свободный размер: Option + край / угол")
             resize.setButtonType(.pushOnPushOff); resizeButton = resize
@@ -705,25 +678,6 @@ final class App: NSObject, NSApplicationDelegate, NSWindowDelegate, NSPopoverDel
         toolbar = p
         updateBoardSizeLabel(); syncColorControls()
         p.orderFrontRegardless()
-    }
-    @objc func presetChanged(_ sender:NSPopUpButton) {
-        switch sender.indexOfSelectedItem {
-        case 1: redInk()
-        case 2: yellowInk()
-        case 3: blueInk()
-        case 4: darkBackground()
-        case 5: lightBackground()
-        default: break
-        }
-        sender.selectItem(at:0)
-    }
-    @objc func annotationChanged(_ sender:NSPopUpButton) {
-        guard let tag = sender.selectedItem?.tag,let tool = DrawingTool(rawValue:tag),tool.isAnnotation else { return }
-        chooseTool(tool)
-        if tool == .text { annotationInput?.isHidden = false; toolbar?.makeKeyAndOrderFront(nil); toolbar?.makeFirstResponder(annotationInput) }
-    }
-    @objc func annotationTextChanged(_ sender:NSTextField) {
-        annotationText = sender.stringValue; ink?.annotationText = annotationText
     }
     @objc func showBrushOptions() {
         // The extra panel is never opened while recording, to avoid showing
@@ -758,16 +712,13 @@ final class App: NSObject, NSApplicationDelegate, NSWindowDelegate, NSPopoverDel
     }
     private func chooseTool(_ tool: DrawingTool) {
         if resizeMode { finishResize() }
-        if let field = annotationInput { annotationTextChanged(field) }
         currentTool = tool; ink?.tool = tool
-        toolControl?.selectedSegment = tool.isAnnotation ? -1 : tool.rawValue
-        if tool.isAnnotation { annotationMenu?.selectItem(withTag:tool.rawValue) } else { annotationMenu?.selectItem(at:0) }
-        annotationInput?.isHidden = tool != .text
+        toolControl?.selectedSegment = tool.rawValue
         canvas?.ignoresMouseEvents = !isBoard && tool == .cursor
         if !isBoard && tool != .cursor { canvas?.orderFrontRegardless() }
     }
     @objc func toolChanged(_ sender: NSSegmentedControl) {
-        chooseTool(DrawingTool(rawValue: sender.selectedSegment) ?? .pen)
+        chooseTool(DrawingTool(rawValue: sender.selectedSegment) ?? .inkBrush)
     }
     @objc func pressureChanged(_ sender: NSButton) {
         pressureEnabled = sender.state == .on
@@ -776,8 +727,6 @@ final class App: NSObject, NSApplicationDelegate, NSWindowDelegate, NSPopoverDel
     }
     @objc func widthChanged(_ sender: NSSlider) { thickness = CGFloat(sender.doubleValue); ink?.thickness = thickness; defaults.set(sender.doubleValue,forKey:"thickness"); brushLabel?.stringValue = String(format:"%.0f пт",sender.doubleValue) }
     @objc func smoothChanged(_ sender: NSSlider) { smoothing = CGFloat(sender.doubleValue/100); ink?.smoothing = smoothing; defaults.set(sender.doubleValue/100,forKey:"smoothing"); smoothLabel?.stringValue = String(format:"%.0f%%",sender.doubleValue) }
-    @objc func blackInk() { setInkColor(NSColor.black.withAlphaComponent(currentColor.alphaComponent)) }
-    @objc func whiteInk() { setInkColor(NSColor.white.withAlphaComponent(currentColor.alphaComponent)) }
     @objc func undo() { ink?.undoStroke() }
     @objc func redo() { ink?.redoStroke() }
     @objc func clear() { ink?.clear() }
