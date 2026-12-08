@@ -57,7 +57,6 @@ final class App: NSObject, NSApplicationDelegate, NSWindowDelegate, NSPopoverDel
     private var resizeMode = false
     private var brushLabel: NSTextField?
     private var brushWidthSlider: NSSlider?
-    private var keyboardMonitor: Any?
     private var savePanel: NSSavePanel?
     private var dialogDepth = 0
     private var hueStrip: HueStrip?
@@ -177,29 +176,6 @@ final class App: NSObject, NSApplicationDelegate, NSWindowDelegate, NSPopoverDel
         redoItem.target = self; redoItem.keyEquivalentModifierMask = [.command,.shift]
         appMenu.addItem(withTitle: "Выход", action: #selector(quit), keyEquivalent: "q").target = self
         appMenuItem.submenu = appMenu; NSApp.mainMenu = main
-        // Local only: do not intercept bracket keys in other applications.
-        keyboardMonitor = NSEvent.addLocalMonitorForEvents(matching:[.keyDown,.flagsChanged]) { [weak self] event in
-            MainActor.assumeIsolated {
-                guard let self = self else { return event }
-                if event.type == .flagsChanged {
-                    self.ink?.updateModifiers(event.modifierFlags)
-                    return event
-                }
-                guard !self.busy,self.savePanel == nil,self.dialogDepth == 0,!self.settingsPopover.isShown,
-                      self.brushOptionsPanel?.isVisible != true,
-                      self.selector == nil,self.currentTool != .cursor,
-                      let w = event.window ?? NSApp.keyWindow,
-                      w === self.canvas || w === self.toolbar,
-                      !(w.firstResponder is NSTextView),
-                      event.modifierFlags.intersection([.command,.control,.option,.shift]).isEmpty
-                else { return event }
-                // US physical bracket positions also work on Russian layouts.
-                let key = event.charactersIgnoringModifiers
-                if key == "[" || event.keyCode == 33 { self.adjustBrushWidth(-1); return nil }
-                if key == "]" || event.keyCode == 30 { self.adjustBrushWidth(1); return nil }
-                return event
-            }
-        }
         NotificationCenter.default.addObserver(self, selector: #selector(displayChanged), name: NSApplication.didChangeScreenParametersNotification, object: nil)
         if let screen = selectedScreen { createToolbar(screen: screen) }
     }
@@ -210,8 +186,26 @@ final class App: NSObject, NSApplicationDelegate, NSWindowDelegate, NSPopoverDel
     func applicationDidBecomeActive(_ notification: Notification) {
         ink?.updateModifiers(NSEvent.modifierFlags)
     }
-    func applicationWillTerminate(_ notification: Notification) {
-        if let monitor = keyboardMonitor { NSEvent.removeMonitor(monitor); keyboardMonitor = nil }
+    // NSWindow.sendEvent is main-actor isolated. Handle shortcuts in our
+    // drawing windows without moving NSEvent across an actor boundary.
+    private func handleDrawingKeyboard(_ event: NSEvent) -> Bool {
+        if event.type == .flagsChanged {
+            if dialogDepth == 0 { ink?.updateModifiers(event.modifierFlags) }
+            return false
+        }
+        guard event.type == .keyDown, !busy, savePanel == nil, dialogDepth == 0,
+              !settingsPopover.isShown, brushOptionsPanel?.isVisible != true,
+              selector == nil, currentTool != .cursor,
+              let w = event.window ?? NSApp.keyWindow,
+              w === canvas || w === toolbar,
+              !(w.firstResponder is NSTextView),
+              event.modifierFlags.intersection([.command,.control,.option,.shift]).isEmpty
+        else { return false }
+        let key = event.charactersIgnoringModifiers
+        // Physical US bracket positions also work on Russian layouts.
+        if key == "[" || event.keyCode == 33 { adjustBrushWidth(-1); return true }
+        if key == "]" || event.keyCode == 30 { adjustBrushWidth(1); return true }
+        return false
     }
     @objc func refreshDevices() {
         guard !recording && !busy else { return }
@@ -477,6 +471,7 @@ final class App: NSObject, NSApplicationDelegate, NSWindowDelegate, NSPopoverDel
         view.pressureSensitivity = brushSensitivity; view.brushTrail = brushTrail
         view.tool = board ? .inkBrush : .cursor; currentTool = view.tool
         p.contentView = view
+        p.onKeyboardEvent = { [weak self] event in self?.handleDrawingKeyboard(event) ?? false }
         ink = view; canvas = p
         p.ignoresMouseEvents = !board
         if board { p.makeKeyAndOrderFront(nil); p.makeFirstResponder(view) } else { p.orderFrontRegardless() }
@@ -721,6 +716,7 @@ final class App: NSObject, NSApplicationDelegate, NSWindowDelegate, NSPopoverDel
             content.frame = CGRect(x:0,y:0,width:minimum,height:h-12)
             scroll.documentView = content; p.contentView = scroll
         } else { p.contentView = content }
+        p.onKeyboardEvent = { [weak self] event in self?.handleDrawingKeyboard(event) ?? false }
         toolbar = p
         updateBoardSizeLabel(); syncColorControls()
         p.orderFrontRegardless()

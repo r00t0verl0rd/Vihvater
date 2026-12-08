@@ -45,8 +45,14 @@ mkdir -p "$app/Contents/MacOS" "$app/Contents/Resources" "$stage/AppIcon.iconset
 cp Info.plist "$app/Contents/Info.plist"
 /usr/bin/plutil -lint "$app/Contents/Info.plist"
 sdk="$(xcrun --sdk macosx --show-sdk-path)"
+swift_flags=(-swift-version 5 -O -whole-module-optimization)
+# CI must stay free of compiler warnings. Local builds still report all
+# diagnostics normally, allowing SDK-specific differences without hiding them.
+if [[ "${CI:-}" == true || "${VIHVATER_STRICT:-}" == 1 ]]; then
+  swift_flags+=(-warnings-as-errors)
+fi
 for arch in "${archs[@]}"; do
-  xcrun swiftc -swift-version 5 -O -whole-module-optimization -sdk "$sdk" \
+  xcrun swiftc "${swift_flags[@]}" -sdk "$sdk" \
     -target "$arch-apple-macos13.0" Sources/*.swift \
     -framework AppKit -framework ScreenCaptureKit -framework AVFoundation \
     -framework VideoToolbox -framework CoreMedia -framework CoreVideo -framework AudioToolbox \
@@ -66,7 +72,11 @@ for arch in "${archs[@]}"; do
   esac
 done
 printf 'Executable architectures: %s\n' "$actual_archs"
-xcrun swift Resources/icon.swift "$stage/icon.png"
+if [[ "${CI:-}" == true || "${VIHVATER_STRICT:-}" == 1 ]]; then
+  xcrun swift -warnings-as-errors Resources/icon.swift "$stage/icon.png"
+else
+  xcrun swift Resources/icon.swift "$stage/icon.png"
+fi
 for size in 16 32 128 256 512; do
   sips -z "$size" "$size" "$stage/icon.png" --out "$stage/AppIcon.iconset/icon_${size}x${size}.png" >/dev/null
   retina=$((size*2))

@@ -215,11 +215,22 @@ final class Recorder: NSObject, SCStreamOutput, SCStreamDelegate, AVCaptureAudio
                 let failure = self.failure
                 self.video?.markAsFinished()
                 self.audio?.markAsFinished()
-                w.finishWriting {
-                    if w.status == .completed {
-                        if let failure = failure { c.resume(throwing: failure) }
-                        else { c.resume() }
-                    } else { c.resume(throwing: w.error ?? CaptureFailure.message("Не удалось завершить MP4.")) }
+                // The completion can run on AVFoundation's own queue.
+                // Return to our media queue before accessing the writer;
+                // do not capture the non-Sendable AVAssetWriter in it.
+                w.finishWriting { [self] in
+                    queue.async { [self] in
+                        guard let completedWriter = writer else {
+                            c.resume(throwing: CaptureFailure.message("Видеофайл недоступен."))
+                            return
+                        }
+                        if completedWriter.status == .completed {
+                            if let failure = failure { c.resume(throwing: failure) }
+                            else { c.resume() }
+                        } else {
+                            c.resume(throwing: completedWriter.error ?? CaptureFailure.message("Не удалось завершить MP4."))
+                        }
+                    }
                 }
             }
         }
