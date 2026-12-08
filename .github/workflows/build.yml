@@ -12,10 +12,16 @@ jobs:
     steps:
       - uses: actions/checkout@v4
       - name: Build universal application and DMG
-        run: bash build.sh
+        run: bash build.sh --universal
       - name: Verify executable architectures and signature
         run: |
-          xcrun lipo Vihvater.app/Contents/MacOS/Vihvater -verify_arch arm64 x86_64
+          archs="$(xcrun lipo -archs Vihvater.app/Contents/MacOS/Vihvater)"
+          for arch in arm64 x86_64; do
+            case " $archs " in
+              *" $arch "*) ;;
+              *) echo "Missing architecture: $arch"; exit 1 ;;
+            esac
+          done
           codesign --verify --strict --verbose=2 Vihvater.app
           hdiutil verify Vihvater.dmg
       - uses: actions/upload-artifact@v4

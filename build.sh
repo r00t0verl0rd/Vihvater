@@ -4,12 +4,23 @@ cd "$(dirname "$0")"
 [[ "$(uname -s)" == Darwin ]] || { echo "macOS is required" >&2; exit 1; }
 xcode-select -p >/dev/null 2>&1 || { echo "Run xcode-select --install" >&2; exit 1; }
 make_dmg=1
-case "${1:-}" in
-  "") ;;
-  --app-only) make_dmg=0 ;;
-  *) echo "Usage: bash build.sh [--app-only]" >&2; exit 2 ;;
-esac
-[[ $# -le 1 ]] || exit 2
+universal=0
+for arg in "$@"; do
+  case "$arg" in
+    --app-only) make_dmg=0 ;;
+    --universal) universal=1 ;;
+    *) echo "Usage: bash build.sh [--app-only] [--universal]" >&2; exit 2 ;;
+  esac
+done
+native_arch="$(uname -m)"
+# A translated Terminal on Apple Silicon reports x86_64.
+if [[ "$(/usr/sbin/sysctl -n hw.optional.arm64 2>/dev/null || true)" == 1 ]]; then
+  native_arch=arm64
+fi
+case "$native_arch" in arm64|x86_64) ;; *) echo "Unsupported architecture: $native_arch" >&2; exit 1 ;; esac
+archs=("$native_arch")
+if [[ "$universal" == 1 ]]; then archs=(arm64 x86_64); fi
+printf 'Building for: %s\n' "${archs[*]}"
 if [[ -e Vihvater.app || -L Vihvater.app ]]; then
   [[ ! -L Vihvater.app && -d Vihvater.app && "$(/usr/libexec/PlistBuddy -c 'Print :CFBundleIdentifier' Vihvater.app/Contents/Info.plist 2>/dev/null)" == local.vihvater.recorder ]] || { echo "Existing Vihvater.app is not our app; move it manually." >&2; exit 1; }
 fi
@@ -34,14 +45,27 @@ mkdir -p "$app/Contents/MacOS" "$app/Contents/Resources" "$stage/AppIcon.iconset
 cp Info.plist "$app/Contents/Info.plist"
 /usr/bin/plutil -lint "$app/Contents/Info.plist"
 sdk="$(xcrun --sdk macosx --show-sdk-path)"
-for arch in arm64 x86_64; do
+for arch in "${archs[@]}"; do
   xcrun swiftc -swift-version 5 -O -whole-module-optimization -sdk "$sdk" \
     -target "$arch-apple-macos13.0" Sources/*.swift \
     -framework AppKit -framework ScreenCaptureKit -framework AVFoundation \
     -framework VideoToolbox -framework CoreMedia -framework CoreVideo -framework AudioToolbox \
     -o "$stage/Vihvater-$arch"
 done
-xcrun lipo -create "$stage/Vihvater-arm64" "$stage/Vihvater-x86_64" -output "$app/Contents/MacOS/Vihvater"
+if [[ "$universal" == 1 ]]; then
+  xcrun lipo -create "$stage/Vihvater-arm64" "$stage/Vihvater-x86_64" -output "$app/Contents/MacOS/Vihvater"
+else
+  mv "$stage/Vihvater-$native_arch" "$app/Contents/MacOS/Vihvater"
+fi
+# -archs with exactly one file works across Apple lipo implementations.
+actual_archs="$(xcrun lipo -archs "$app/Contents/MacOS/Vihvater")"
+for arch in "${archs[@]}"; do
+  case " $actual_archs " in
+    *" $arch "*) ;;
+    *) echo "Missing architecture: $arch (found: $actual_archs)" >&2; exit 1 ;;
+  esac
+done
+printf 'Executable architectures: %s\n' "$actual_archs"
 xcrun swift Resources/icon.swift "$stage/icon.png"
 for size in 16 32 128 256 512; do
   sips -z "$size" "$size" "$stage/icon.png" --out "$stage/AppIcon.iconset/icon_${size}x${size}.png" >/dev/null
@@ -51,7 +75,6 @@ done
 iconutil -c icns "$stage/AppIcon.iconset" -o "$app/Contents/Resources/AppIcon.icns"
 codesign --force --sign - "$app"
 codesign --verify --strict "$app"
-xcrun lipo "$app/Contents/MacOS/Vihvater" -verify_arch arm64 x86_64
 if [[ "$make_dmg" == 1 ]]; then
   mkdir -p "$stage/disk"
   ditto "$app" "$stage/disk/Vihvater.app"
