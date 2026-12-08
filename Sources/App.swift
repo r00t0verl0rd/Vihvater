@@ -446,7 +446,7 @@ final class App: NSObject, NSApplicationDelegate, NSWindowDelegate, NSPopoverDel
         popover.show(relativeTo:anchor.bounds,of:anchor,preferredEdge:.maxY)
     }
     @objc func showPenSettings() {
-        guard !busy,dialogDepth==0,savePanel==nil,selector==nil else { return }
+        guard !editingPaper,!busy,dialogDepth==0,savePanel==nil,selector==nil else { return }
         if penPopover.isShown { closePenSettings(); return }
         closeSettings()
         if toolbar==nil,let screen=selectedScreen { createToolbar(screen:screen) }
@@ -518,7 +518,7 @@ final class App: NSObject, NSApplicationDelegate, NSWindowDelegate, NSPopoverDel
         for (index,value) in values.enumerated() {
             if penSliders[index].doubleValue != Double(value) { penSliders[index].doubleValue=Double(value) }
             penValues[index].stringValue=String(format:index==0 ? "%.0f°" : (index==2 ? "%.1f%%" : "%.0f%%"),Double(value))
-            penSliders[index].isEnabled=index==0 || pressureEnabled
+            penSliders[index].isEnabled = !editingPaper && (index==0 || pressureEnabled)
         }
     }
     private func applyPenSettings() {
@@ -532,6 +532,7 @@ final class App: NSObject, NSApplicationDelegate, NSWindowDelegate, NSPopoverDel
         syncPenSettings()
     }
     @objc private func penSettingChanged(_ sender:NSSlider) {
+        guard !editingPaper else { return }
         let value=CGFloat(sender.doubleValue)
         switch sender.tag {
         case 0: calligraphy.angle=max(-90,min(90,value.rounded()))
@@ -543,6 +544,7 @@ final class App: NSObject, NSApplicationDelegate, NSWindowDelegate, NSPopoverDel
         applyPenSettings()
     }
     @objc private func resetPenSettings() {
+        guard !editingPaper else { return }
         calligraphy = .standard
         applyPenSettings()
     }
@@ -790,7 +792,9 @@ final class App: NSObject, NSApplicationDelegate, NSWindowDelegate, NSPopoverDel
         let next = paper && isBoard
         if editingPaper != next {
             editingPaper = next
+            if next { closePenSettings() }
             syncColorControls()
+            syncPenSettings()
         }
     }
     @objc func togglePaperPalette(_ sender: NSButton) {
@@ -1255,14 +1259,15 @@ final class App: NSObject, NSApplicationDelegate, NSWindowDelegate, NSPopoverDel
         closeSettings(); chooseTool(.cursor); canvas?.orderOut(nil); toolbar?.orderOut(nil)
     }
     private func syncToolSettingsControls() {
-        let drawing = currentTool != .cursor
+        let drawing = !editingPaper && currentTool != .cursor
         let erasing = currentTool == .eraser
+        let brush = drawing && currentTool == .inkBrush
         brushWidthSlider?.isEnabled = drawing
         brushWidthSlider?.maxValue = Double(currentTool.maximumDiameter)
         brushWidthSlider?.doubleValue = Double(thickness)
         brushWidthSlider?.toolTip = "Размер 1–\(Int(currentTool.maximumDiameter)) пт · [ уменьшить / ] увеличить"
         brushLabel?.stringValue = strokeWidthText()
-        opacitySlider?.isEnabled = drawing && !editingPaper
+        opacitySlider?.isEnabled = drawing
         opacitySlider?.doubleValue = Double(selectedSettings.opacity)*100
         opacityLabel?.stringValue = String(format:"%.0f%%",Double(selectedSettings.opacity)*100)
         glowSlider?.isEnabled = drawing
@@ -1270,12 +1275,15 @@ final class App: NSObject, NSApplicationDelegate, NSWindowDelegate, NSPopoverDel
         glowLabel?.stringValue = String(format:"%.0f%%",Double(glowIntensity)*100)
         effectTitle?.stringValue = erasing ? "Мягкость" : "Свечение"
         glowSlider?.toolTip = erasing ? "Мягкость края ластика" : "Интенсивность свечения чернил"
-        pressureToggle?.isEnabled = currentTool == .inkBrush
-        penButton?.isEnabled = !busy && savePanel == nil && dialogDepth == 0
-        bendSlider?.isEnabled = currentTool == .inkBrush
+        pressureToggle?.isEnabled = brush
+        penButton?.isEnabled = !editingPaper && !busy && savePanel == nil && dialogDepth == 0
+        bendSlider?.isEnabled = brush
+        brushLabel?.textColor = drawing ? .labelColor : .secondaryLabelColor
+        opacityLabel?.textColor = drawing ? .labelColor : .secondaryLabelColor
+        glowLabel?.textColor = drawing ? .labelColor : .secondaryLabelColor
         bendSlider?.doubleValue = Double(brushBend)*100
         bendLabel?.stringValue = String(format:"%.0f%%",Double(brushBend)*100)
-        bendLabel?.textColor = currentTool == .inkBrush ? .labelColor : .secondaryLabelColor
+        bendLabel?.textColor = brush ? .labelColor : .secondaryLabelColor
     }
     private func chooseTool(_ tool: DrawingTool) {
         closePenSettings()
@@ -1320,7 +1328,7 @@ final class App: NSObject, NSApplicationDelegate, NSWindowDelegate, NSPopoverDel
         }
     }
     @objc func glowChanged(_ sender: NSSlider) {
-        guard currentTool != .cursor else { return }
+        guard !editingPaper,currentTool != .cursor else { return }
         glowIntensity = CGFloat(max(0,min(100,sender.doubleValue))/100)
         if currentTool == .eraser {
             ink?.eraserSoftness = eraserSettings.effect
@@ -1332,13 +1340,17 @@ final class App: NSObject, NSApplicationDelegate, NSWindowDelegate, NSPopoverDel
         glowLabel?.stringValue = String(format:"%.0f%%",Double(glowIntensity)*100)
     }
     @objc func bendChanged(_ sender: NSSlider) {
-        guard currentTool == .inkBrush else { return }
+        guard !editingPaper,currentTool == .inkBrush else { return }
         brushBend = CGFloat(max(0,min(100,sender.doubleValue))/100)
         ink?.nibBend = brushBend
         bendLabel?.stringValue = String(format:"%.0f%%",Double(brushBend)*100)
         defaults.set(Double(brushBend),forKey:"brushBend")
     }
     @objc func pressureChanged(_ sender: NSButton) {
+        guard !editingPaper,currentTool == .inkBrush else {
+            sender.state = pressureEnabled ? .on : .off
+            return
+        }
         pressureEnabled = sender.state == .on
         ink?.pressureEnabled = pressureEnabled
         defaults.set(pressureEnabled, forKey: "pressureEnabled")
@@ -1350,7 +1362,7 @@ final class App: NSObject, NSApplicationDelegate, NSWindowDelegate, NSPopoverDel
         return String(format:"%.1f пт",diameter)
     }
     private func setBrushWidth(_ value: CGFloat) {
-        guard currentTool != .cursor else { return }
+        guard !editingPaper,currentTool != .cursor else { return }
         thickness = currentTool.clampedDiameter(value)
         brushWidthSlider?.doubleValue = Double(thickness)
         ink?.configureTool(currentTool,diameter:thickness)
@@ -1477,7 +1489,7 @@ final class App: NSObject, NSApplicationDelegate, NSWindowDelegate, NSPopoverDel
     func setBusy(_ value: Bool) {
         busy = value
         if value { closePenSettings() }
-        penButton?.isEnabled = !value
+        penButton?.isEnabled = !value && !editingPaper
         for c in [mode,monitor,microphone,resolution,fps,container,codec] { c.isEnabled = !value && !recording }
         syncVideoSettings()
         stopItem.isEnabled = !value
@@ -1680,6 +1692,38 @@ final class App: NSObject, NSApplicationDelegate, NSWindowDelegate, NSPopoverDel
             throw CaptureFailure.message("Pen UI regression: direct menu action failed")
         }
         print("Pen UI target/action and popover visibility tests passed.")
+        // Check the actual board-mode controls, not just a Boolean model.
+        app.closePenSettings()
+        app.toolbar?.orderOut(nil)
+        app.mode.selectItem(at:0)
+        app.currentTool = .inkBrush
+        app.createToolbar(screen:screen)
+        guard let paper=app.paperButton,let width=app.brushWidthSlider,
+              let density=app.opacitySlider,let effect=app.glowSlider,let bend=app.bendSlider,
+              let pressure=app.pressureToggle,let pen=app.penButton else {
+            throw CaptureFailure.message("Palette regression: missing controls")
+        }
+        for tool in [DrawingTool.inkBrush,.eraser,.cursor] {
+            app.currentTool=tool
+            app.syncToolSettingsControls()
+            paper.performClick(nil)
+            guard app.editingPaper,[width,density,effect,bend].allSatisfy({ !$0.isEnabled }),
+                  !pressure.isEnabled,!pen.isEnabled else {
+                throw CaptureFailure.message("Palette regression: drawing controls enabled during paper editing")
+            }
+            app.showPenSettings()
+            guard !app.penPopover.isShown else {
+                throw CaptureFailure.message("Palette regression: pen opened during paper editing")
+            }
+            paper.performClick(nil)
+            let drawing=tool != .cursor
+            let brush=tool == .inkBrush
+            guard !app.editingPaper,width.isEnabled==drawing,density.isEnabled==drawing,
+                  effect.isEnabled==drawing,bend.isEnabled==brush,pressure.isEnabled==brush,pen.isEnabled else {
+                throw CaptureFailure.message("Palette regression: controls not restored for selected tool")
+            }
+        }
+        print("Paper palette control availability tests passed.")
     }
     func applicationShouldTerminate(_ sender: NSApplication) -> NSApplication.TerminateReply {
         if busy && recording { return .terminateCancel }
