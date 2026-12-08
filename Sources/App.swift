@@ -759,9 +759,13 @@ final class App: NSObject, NSApplicationDelegate, NSWindowDelegate, NSPopoverDel
             stack.alignment = .centerY; stack.spacing = ToolbarStyle.gap; return stack
         }
         func group(_ title:String,_ views:[NSView]) -> NSStackView {
-            let name = label(title)
-            name.font = .systemFont(ofSize:11,weight:.semibold)
-            let g = row([name]+views)
+            var elements = views
+            if !title.isEmpty {
+                let name = label(title)
+                name.font = .systemFont(ofSize:11,weight:.semibold)
+                elements.insert(name,at:0)
+            }
+            let g = row(elements)
             g.edgeInsets = NSEdgeInsets(top:4,left:8,bottom:4,right:8)
             g.wantsLayer = true
             g.layer?.cornerRadius = 11
@@ -811,12 +815,30 @@ final class App: NSObject, NSApplicationDelegate, NSWindowDelegate, NSPopoverDel
         let preview = InkColorPreview(frame:.zero); colorPreview = preview
         preview.widthAnchor.constraint(equalToConstant:ToolbarStyle.height).isActive = true; preview.heightAnchor.constraint(equalToConstant:ToolbarStyle.height).isActive = true
         preview.toolTip = "Текущий цвет чернил"
-        let opacity = slider(100,5,100,#selector(opacityChanged(_:)),"Непрозрачность",65); opacitySlider = opacity
-        let opacityValue = label("100%"); opacityValue.widthAnchor.constraint(equalToConstant:36).isActive = true; opacityLabel = opacityValue
-        let glow = slider(Double(glowIntensity)*100,0,100,#selector(glowChanged(_:)),"Свечение чернил: 0% — без ореола, 100% — усиленный ореол",60)
+        let sliderWidth: CGFloat = 66
+        let valueWidth: CGFloat = 51
+        func sliderValue(_ text:String) -> NSTextField {
+            let value = label(text)
+            value.font = .monospacedDigitSystemFont(ofSize:11,weight:.medium)
+            value.alignment = .right
+            value.widthAnchor.constraint(equalToConstant:valueWidth).isActive = true
+            return value
+        }
+        func parameter(_ title:String,_ control:NSSlider,_ value:NSTextField) -> NSStackView {
+            let name = label(title)
+            name.alignment = .left
+            name.widthAnchor.constraint(equalToConstant:54).isActive = true
+            let stack = row([name,control,value])
+            stack.spacing = 4
+            stack.setContentHuggingPriority(.required,for:.horizontal)
+            stack.setContentCompressionResistancePriority(.required,for:.horizontal)
+            return stack
+        }
+        let opacity = slider(100,5,100,#selector(opacityChanged(_:)),"Непрозрачность",sliderWidth); opacitySlider = opacity
+        let opacityValue = sliderValue("100%"); opacityLabel = opacityValue
+        let glow = slider(Double(glowIntensity)*100,0,100,#selector(glowChanged(_:)),"Свечение чернил: 0% — без ореола, 100% — усиленный ореол",sliderWidth)
         glowSlider = glow
-        let glowValue = label(String(format:"%.0f%%",Double(glowIntensity)*100))
-        glowValue.widthAnchor.constraint(equalToConstant:36).isActive = true
+        let glowValue = sliderValue(String(format:"%.0f%%",Double(glowIntensity)*100))
         glowLabel = glowValue
         glow.isEnabled = currentTool == .inkBrush
         let undoButton = button("","arrow.uturn.backward",#selector(undo),"Отмена (⌘Z)")
@@ -834,21 +856,26 @@ final class App: NSObject, NSApplicationDelegate, NSWindowDelegate, NSPopoverDel
         record.heightAnchor.constraint(equalToConstant:ToolbarStyle.height).isActive = true
         record.widthAnchor.constraint(equalToConstant:126).isActive = true
         recordButton = record
-        let toolGroup = group("Рисование",[tools,undoButton,redoButton])
+        let toolGroup = group("",[tools,undoButton,redoButton])
         let palette = group("Цвет",[strip,field,preview])
         paletteLabel = palette.arrangedSubviews.first as? NSTextField
         paletteLabel?.widthAnchor.constraint(equalToConstant:34).isActive = true
         preview.onSelectInk = { [weak self] in self?.setPaletteTarget(paper:false) }
         let actions = row([config,record])
-        let width = slider(Double(thickness),1,24,#selector(widthChanged(_:)),"Толщина · [ уменьшить / ] увеличить",72)
+        let width = slider(Double(thickness),1,24,#selector(widthChanged(_:)),"Толщина · [ уменьшить / ] увеличить",sliderWidth)
         brushWidthSlider = width
-        let widthValue = label(strokeWidthText()); widthValue.widthAnchor.constraint(equalToConstant:59).isActive = true; brushLabel = widthValue
+        let widthValue = sliderValue(strokeWidthText()); brushLabel = widthValue
         widthValue.toolTip = "Размер в пунктах: максимальный диаметр чернил или диаметр ластика"
         let pressure = NSButton(checkboxWithTitle:"Нажим",target:self,action:#selector(pressureChanged(_:)))
         pressure.controlSize = .large; pressure.state = pressureEnabled ? .on : .off; pressureToggle = pressure
         pressure.heightAnchor.constraint(equalToConstant:ToolbarStyle.height).isActive = true
-        let adjustments = group("Кисть",[label("Размер"),width,widthValue,label("Плотность"),opacity,opacityValue,
-                                        label("Свечение"),glow,glowValue,pressure])
+        let adjustments = group("",[
+            parameter("Размер",width,widthValue),
+            parameter("Плотность",opacity,opacityValue),
+            parameter("Свечение",glow,glowValue),
+            pressure
+        ])
+        adjustments.spacing = 8
         openButton = nil
         closeCanvasButton = nil
         clearCanvasButton = clearButton
