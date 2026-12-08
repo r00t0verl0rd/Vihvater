@@ -17,6 +17,36 @@ enum DrawingTool: Int {
     }
 }
 
+// A tilted, rounded nib. At zero it is circular; at full bend its
+// minor axis is 22% of its major axis. Both the cursor and swept outline
+// use the same ellipse, including the pressure-scaled radii.
+private enum InkNib {
+    private static let q: CGFloat = 0.7071067811865476
+    static func ratio(_ bend: CGFloat) -> CGFloat { 1-0.78*max(0,min(1,bend)) }
+    static func append(_ path: CGMutablePath,at p: CGPoint,radius r: CGFloat,ratio: CGFloat) {
+        if ratio >= 0.9999 {
+            path.move(to:CGPoint(x:p.x+r,y:p.y))
+            path.addArc(center:p,radius:r,startAngle:0,endAngle:.pi*2,clockwise:false)
+        } else {
+            let major = q*r, minor = major*ratio
+            let transform = CGAffineTransform(a:major,b:-major,c:minor,d:minor,tx:p.x,ty:p.y)
+            path.move(to:CGPoint(x:1,y:0),transform:transform)
+            path.addArc(center:.zero,radius:1,startAngle:0,endAngle:.pi*2,clockwise:false,transform:transform)
+        }
+        path.closeSubpath()
+    }
+    // Support vector of the ellipse in the segment normal direction.
+    // The swept ribbon touches both ellipses tangentially rather than
+    // stacking separated dabs or approximating them with round caps.
+    static func support(nx: CGFloat,ny: CGFloat,ratio: CGFloat) -> CGPoint {
+        if ratio >= 0.9999 { return CGPoint(x:nx,y:ny) }
+        let u = q*(nx-ny),v = q*(nx+ny)
+        let r2 = ratio*ratio
+        let denominator = max(0.0001,sqrt(u*u+r2*v*v))
+        return CGPoint(x:q*(u+r2*v)/denominator,y:q*(-u+r2*v)/denominator)
+    }
+}
+
 final class InkView: NSView {
     private struct Sample {
         var point: CGPoint
@@ -31,6 +61,7 @@ final class InkView: NSView {
         let sensitivity: CGFloat = 1
         let trail: CGFloat = 1
         let glow: CGFloat
+        let nibRatio: CGFloat
         var usesPressure = false
         var samples: [Sample] = []
         var committed = CGMutablePath()
@@ -58,16 +89,20 @@ final class InkView: NSView {
             return b.insetBy(dx:-glowPadding,dy:-glowPadding)
         }
         init(color: NSColor, width: CGFloat, tool: DrawingTool,
-             smoothing: CGFloat, pressureAllowed: Bool, glow: CGFloat) {
+             smoothing: CGFloat, pressureAllowed: Bool, glow: CGFloat, bend: CGFloat) {
             self.color = color; self.width = width; self.tool = tool
             self.smoothing = smoothing; self.pressureAllowed = pressureAllowed
             self.glow = glow
+            self.nibRatio = tool == .inkBrush ? InkNib.ratio(bend) : 1
         }
     }
     var ink = NSColor.systemBlue
     private var thickness: CGFloat = 4
     var pressureEnabled = true
     var glowIntensity: CGFloat = 1
+    var nibBend: CGFloat = 0 { didSet {
+        if oldValue != nibBend && tool == .inkBrush { refreshDrawingCursor() }
+    } }
     var eraserOpacity: CGFloat = 1
     var eraserSoftness: CGFloat = 0
     func configureTool(_ selected: DrawingTool,diameter: CGFloat) {
@@ -204,6 +239,7 @@ final class InkView: NSView {
         let diameter = selectedTool.nominalDiameter(thickness)
         let radius = diameter/2
         let erasing = selectedTool == .eraser
+        let ratio = erasing ? CGFloat(1) : InkNib.ratio(nibBend)
         let side = ceil(diameter + (erasing ? 8 : 28))
         // Flipped drawing coordinates and top-left hot spot share an origin.
         let center = CGPoint(x:radius+4,y:radius+(erasing ? 4 : 24))
@@ -216,9 +252,18 @@ final class InkView: NSView {
             }
             // Exact nominal diameter in points; nothing is filled inside the
             // ring. At low pen pressure the actual ink can be narrower.
-            let circle = NSBezierPath(ovalIn:CGRect(x:center.x-radius,y:center.y-radius,
-                                                    width:diameter,height:diameter))
-            outline(circle,width:0.9)
+            let nib = CGMutablePath()
+            InkNib.append(nib,at:center,radius:radius,ratio:ratio)
+            if let ctx = NSGraphicsContext.current?.cgContext {
+                ctx.saveGState()
+                ctx.setStrokeColor(NSColor.black.cgColor)
+                ctx.setLineWidth(2.9)
+                ctx.addPath(nib); ctx.strokePath()
+                ctx.setStrokeColor(NSColor.white.cgColor)
+                ctx.setLineWidth(0.9)
+                ctx.addPath(nib); ctx.strokePath()
+                ctx.restoreGState()
+            }
             guard !erasing else { return true }
 
             // Place the small tool silhouette above/right of the ring so it
@@ -515,22 +560,20 @@ final class InkView: NSView {
         let floor: CGFloat = stroke.tool == .inkBrush ? 0.025 : 0.12
         return max(0.12,stroke.width*(floor+(1-floor)*pow(p,exponent))*velocity/2)
     }
-    private func disk(_ path: CGMutablePath,_ p: CGPoint,_ r: CGFloat) {
-        path.move(to:CGPoint(x:p.x+r,y:p.y))
-        path.addArc(center:p,radius:r,startAngle:0,endAngle:.pi*2,clockwise:false)
-        path.closeSubpath()
+    private func disk(_ path: CGMutablePath,_ p: CGPoint,_ r: CGFloat,ratio: CGFloat) {
+        InkNib.append(path,at:p,radius:r,ratio:ratio)
     }
-    private func ribbon(_ path: CGMutablePath,_ a: CGPoint,_ b: CGPoint,_ r0: CGFloat,_ r1: CGFloat) {
+    private func ribbon(_ path: CGMutablePath,_ a: CGPoint,_ b: CGPoint,_ r0: CGFloat,_ r1: CGFloat,ratio: CGFloat) {
         let d = distance(a,b)
         if d > 0.0001 {
-            let nx = -(b.y-a.y)/d, ny = (b.x-a.x)/d
-            path.move(to:CGPoint(x:a.x-nx*r0,y:a.y-ny*r0))
-            path.addLine(to:CGPoint(x:b.x-nx*r1,y:b.y-ny*r1))
-            path.addLine(to:CGPoint(x:b.x+nx*r1,y:b.y+ny*r1))
-            path.addLine(to:CGPoint(x:a.x+nx*r0,y:a.y+ny*r0))
+            let n = InkNib.support(nx:-(b.y-a.y)/d,ny:(b.x-a.x)/d,ratio:ratio)
+            path.move(to:CGPoint(x:a.x-n.x*r0,y:a.y-n.y*r0))
+            path.addLine(to:CGPoint(x:b.x-n.x*r1,y:b.y-n.y*r1))
+            path.addLine(to:CGPoint(x:b.x+n.x*r1,y:b.y+n.y*r1))
+            path.addLine(to:CGPoint(x:a.x+n.x*r0,y:a.y+n.y*r0))
             path.closeSubpath()
         }
-        disk(path,b,r1)
+        disk(path,b,r1,ratio:ratio)
     }
     private func unit(_ a: CGPoint,_ b: CGPoint) -> CGPoint {
         let d = distance(a,b)
@@ -548,10 +591,10 @@ final class InkView: NSView {
     private func segment(_ stroke: Stroke,_ i: Int, into path: CGMutablePath) {
         let points = stroke.samples
         let a = points[i], b = points[i+1]
-        disk(path,a.point,a.radius)
+        disk(path,a.point,a.radius,ratio:stroke.nibRatio)
         let d = distance(a.point,b.point)
         if stroke.smoothing <= 0.001 || d < 0.001 {
-            ribbon(path,a.point,b.point,a.radius,b.radius)
+            ribbon(path,a.point,b.point,a.radius,b.radius,ratio:stroke.nibRatio)
             return
         }
         let p0 = points[max(0,i-1)].point
@@ -572,7 +615,7 @@ final class InkView: NSView {
                             y:u*u*u*a.point.y+3*u*u*t*c1.y+3*u*t*t*c2.y+t*t*t*b.point.y)
             let eased = t*t*(3-2*t)
             let r = a.radius+(b.radius-a.radius)*eased
-            ribbon(path,last,p,lastR,r)
+            ribbon(path,last,p,lastR,r,ratio:stroke.nibRatio)
             last = p; lastR = r
         }
     }
@@ -598,7 +641,7 @@ final class InkView: NSView {
         }
         let tail = CGMutablePath()
         if count == 1, let first = stroke.samples.first {
-            disk(tail,first.point,first.radius)
+            disk(tail,first.point,first.radius,ratio:stroke.nibRatio)
         } else if stroke.committedCount < count-1 {
             for i in stroke.committedCount..<(count-1) { segment(stroke,i,into:tail) }
         }
@@ -627,7 +670,7 @@ final class InkView: NSView {
         let strokeColor = tool == .eraser ? NSColor.black.withAlphaComponent(eraserOpacity) : ink
         let stroke = Stroke(color:strokeColor,width:tool.nominalDiameter(thickness),
                             tool:tool,smoothing:max(0,min(1,smoothing)),pressureAllowed:tool == .inkBrush && pressureEnabled,
-                            glow:tool == .eraser ? eraserSoftness : max(0,min(1,glowIntensity)))
+                            glow:tool == .eraser ? eraserSoftness : max(0,min(1,glowIntensity)),bend:nibBend)
         if stroke.pressureAllowed, let pressure = tabletPressure(event) {
             stroke.usesPressure = true; stroke.pressure = pressure
         }
@@ -752,9 +795,9 @@ final class InkView: NSView {
 // Shared visual metrics for the native toolbar and its color controls.
 @MainActor
 enum ToolbarStyle {
-    static let height: CGFloat = 32
-    static let gap: CGFloat = 7
-    static let paletteRadius: CGFloat = 9
+    static let height: CGFloat = 28
+    static let gap: CGFloat = 6
+    static let paletteRadius: CGFloat = 8
     static func track(_ bounds: CGRect) -> CGRect { bounds.insetBy(dx:1.5,dy:1.5) }
     static func range(_ track: CGRect) -> CGRect { track.insetBy(dx:7,dy:7) }
     static func shape(_ rect: CGRect) -> NSBezierPath {

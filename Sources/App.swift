@@ -65,6 +65,9 @@ final class App: NSObject, NSApplicationDelegate, NSWindowDelegate, NSPopoverDel
     private var glowSlider: NSSlider?
     private var glowLabel: NSTextField?
     private var effectTitle: NSTextField?
+    private var bendSlider: NSSlider?
+    private var bendLabel: NSTextField?
+    private var brushBend: CGFloat = 0
     private struct ToolSettings {
         var diameter: CGFloat
         var opacity: CGFloat
@@ -162,6 +165,7 @@ final class App: NSObject, NSApplicationDelegate, NSWindowDelegate, NSPopoverDel
         defaults.removeObject(forKey:"brushSensitivity")
         defaults.removeObject(forKey:"brushTrail")
         brushSettings.effect = savedSetting("glowIntensity",1,0,1)
+        brushBend = savedSetting("brushBend",0,0,1)
         micGain.doubleValue = max(0,min(18,defaults.double(forKey: "micGainDB")))
         micGain.target = self; micGain.action = #selector(micGainChanged(_:))
         micGain.isContinuous = true
@@ -424,7 +428,7 @@ final class App: NSObject, NSApplicationDelegate, NSWindowDelegate, NSPopoverDel
         ink = nil; region = nil
         resizeButton = nil; brushLabel = nil; brushWidthSlider = nil
         hueStrip = nil; colorField = nil; colorPreview = nil; opacitySlider = nil; opacityLabel = nil
-        glowSlider = nil; glowLabel = nil; effectTitle = nil
+        glowSlider = nil; glowLabel = nil; effectTitle = nil; bendSlider = nil; bendLabel = nil
     }
     private func hideCanvas() {
         finishResize()
@@ -545,6 +549,7 @@ final class App: NSObject, NSApplicationDelegate, NSWindowDelegate, NSPopoverDel
         if board { view.onGeometryEnd = { [weak self] in self?.rememberBoardSize() } }
         view.pressureEnabled = pressureEnabled
         view.glowIntensity = brushSettings.effect
+        view.nibBend = brushBend
         view.eraserOpacity = eraserSettings.opacity
         view.eraserSoftness = eraserSettings.effect
         view.onHistoryChange = { [weak self] in self?.syncClearButton() }
@@ -774,13 +779,13 @@ final class App: NSObject, NSApplicationDelegate, NSWindowDelegate, NSPopoverDel
         p.isReleasedWhenClosed = false; p.collectionBehavior = [.canJoinAllSpaces,.fullScreenAuxiliary]
         func button(_ title:String,_ symbol:String,_ action:Selector,_ tip:String? = nil) -> NSButton {
             let b = NSButton(title:title,target:self,action:action)
-            b.bezelStyle = .rounded; b.controlSize = .large; b.font = .systemFont(ofSize:12,weight:.medium)
+            b.bezelStyle = .rounded; b.controlSize = .regular; b.font = .systemFont(ofSize:11,weight:.medium)
             b.toolTip = tip ?? title
             if let image = NSImage(systemSymbolName:symbol,accessibilityDescription:tip ?? title) {
                 b.image = image; b.imagePosition = title.isEmpty ? .imageOnly : .imageLeading
             } else if title.isEmpty { b.title = String((tip ?? "?").prefix(1)) }
             b.heightAnchor.constraint(equalToConstant:ToolbarStyle.height).isActive = true
-            b.widthAnchor.constraint(greaterThanOrEqualToConstant:36).isActive = true
+            b.widthAnchor.constraint(greaterThanOrEqualToConstant:32).isActive = true
             b.setContentCompressionResistancePriority(.required,for:.horizontal)
             return b
         }
@@ -803,11 +808,11 @@ final class App: NSObject, NSApplicationDelegate, NSWindowDelegate, NSPopoverDel
                 elements.insert(name,at:0)
             }
             let g = row(elements)
-            g.edgeInsets = NSEdgeInsets(top:4,left:8,bottom:4,right:8)
+            g.edgeInsets = NSEdgeInsets(top:3,left:7,bottom:3,right:7)
             g.wantsLayer = true
-            g.layer?.cornerRadius = 11
+            g.layer?.cornerRadius = 9
             g.layer?.backgroundColor = NSColor.labelColor.withAlphaComponent(0.045).cgColor
-            g.layer?.borderColor = NSColor.separatorColor.withAlphaComponent(0.5).cgColor
+            g.layer?.borderColor = NSColor.separatorColor.withAlphaComponent(0.35).cgColor
             g.layer?.borderWidth = 0.5
             g.setContentHuggingPriority(.required,for:.horizontal)
             g.setContentCompressionResistancePriority(.required,for:.horizontal)
@@ -821,22 +826,22 @@ final class App: NSObject, NSApplicationDelegate, NSWindowDelegate, NSPopoverDel
         var sliderWidths:[NSLayoutConstraint] = []
         func slider(_ value:Double,_ min:Double,_ max:Double,_ action:Selector,_ tip:String,_ w:CGFloat) -> NSSlider {
             let s = NSSlider(value:value,minValue:min,maxValue:max,target:self,action:action)
-            s.controlSize = .large; s.isContinuous = true; s.toolTip = tip
+            s.controlSize = .small; s.isContinuous = true; s.toolTip = tip
             let width = s.widthAnchor.constraint(equalToConstant:w)
             width.isActive = true
             sliderWidths.append(width)
-            s.heightAnchor.constraint(equalToConstant:24).isActive = true
+            s.heightAnchor.constraint(equalToConstant:19).isActive = true
             return s
         }
         let labels = ["Чернила","Ластик","Курсор"]
         let tools = NSSegmentedControl(labels:labels,trackingMode:.selectOne,target:self,action:#selector(toolChanged(_:)))
-        tools.controlSize = .large; tools.segmentStyle = .rounded
+        tools.controlSize = .regular; tools.segmentStyle = .rounded
         tools.heightAnchor.constraint(equalToConstant:ToolbarStyle.height).isActive = true
         for (i,symbol) in ["paintbrush.pointed.fill","eraser","cursorarrow"].enumerated() {
             if let image = NSImage(systemSymbolName:symbol,accessibilityDescription:labels[i]) {
                 tools.setImage(image,forSegment:i); tools.setLabel("",forSegment:i)
             }
-            tools.setToolTip(labels[i],forSegment:i); tools.setWidth(38,forSegment:i)
+            tools.setToolTip(labels[i],forSegment:i); tools.setWidth(32,forSegment:i)
         }
         tools.selectedSegment = currentTool.rawValue; toolControl = tools
         let strip = HueStrip(frame:.zero); hueStrip = strip
@@ -856,7 +861,7 @@ final class App: NSObject, NSApplicationDelegate, NSWindowDelegate, NSPopoverDel
         let preview = InkColorPreview(frame:.zero); colorPreview = preview
         preview.widthAnchor.constraint(equalToConstant:ToolbarStyle.height).isActive = true; preview.heightAnchor.constraint(equalToConstant:ToolbarStyle.height).isActive = true
         preview.toolTip = "Текущий цвет чернил"
-        let sliderWidth: CGFloat = 132
+        let sliderWidth: CGFloat = 108
         func sliderValue(_ text:String) -> NSTextField {
             let value = label(text)
             value.font = .monospacedDigitSystemFont(ofSize:11,weight:.semibold)
@@ -872,7 +877,7 @@ final class App: NSObject, NSApplicationDelegate, NSWindowDelegate, NSPopoverDel
             let stack = NSStackView(views:[header,control])
             stack.orientation = .vertical
             stack.alignment = .leading
-            stack.spacing = 1
+            stack.spacing = 0
             header.widthAnchor.constraint(equalTo:control.widthAnchor).isActive = true
             stack.setContentHuggingPriority(.required,for:.horizontal)
             stack.setContentCompressionResistancePriority(.required,for:.horizontal)
@@ -885,6 +890,11 @@ final class App: NSObject, NSApplicationDelegate, NSWindowDelegate, NSPopoverDel
         let glowValue = sliderValue(String(format:"%.0f%%",Double(glowIntensity)*100))
         glowLabel = glowValue
         glow.isEnabled = currentTool != .cursor
+        let bend = slider(Double(brushBend)*100,0,100,#selector(bendChanged(_:)),
+                          "Изгиб: 0% — круглая кисть, 100% — наклонное перо",sliderWidth)
+        bendSlider = bend
+        let bendValue = sliderValue(String(format:"%.0f%%",Double(brushBend)*100))
+        bendLabel = bendValue
         let undoButton = button("","arrow.uturn.backward",#selector(undo),"Отмена (⌘Z)")
         let redoButton = button("","arrow.uturn.forward",#selector(redo),"Повтор")
         let clearButton = button("Очистить","trash",#selector(clear),"Очистить холст / слой рисунка")
@@ -893,34 +903,34 @@ final class App: NSObject, NSApplicationDelegate, NSWindowDelegate, NSPopoverDel
             clearButton.imagePosition = .noImage
         }
         clearButton.widthAnchor.constraint(greaterThanOrEqualToConstant:isBoard ? 78 : 94).isActive = true
-        let config = button("","gearshape",#selector(showSettings),"Настройки записи"); settingsButton = config
+        let config = button("Настройки","gearshape",#selector(showSettings),"Настройки записи"); settingsButton = config
         let record = RecordToolbarButton(title:recording ? "Стоп" : "Запись",target:self,action:#selector(toggleRecord))
         record.isBordered = false
         record.toolTip = "Начать или остановить запись (⌘R)"
         record.heightAnchor.constraint(equalToConstant:ToolbarStyle.height).isActive = true
-        record.widthAnchor.constraint(equalToConstant:126).isActive = true
+        let rightWidth: CGFloat = 126
+        record.widthAnchor.constraint(equalToConstant:rightWidth).isActive = true
+        config.widthAnchor.constraint(equalToConstant:rightWidth).isActive = true
         recordButton = record
-        let toolGroup = group("",[tools,undoButton,redoButton])
         let palette = group("Цвет",[strip,field,preview])
         paletteLabel = palette.arrangedSubviews.first as? NSTextField
         paletteLabel?.widthAnchor.constraint(equalToConstant:34).isActive = true
         preview.onSelectInk = { [weak self] in self?.setPaletteTarget(paper:false) }
-        let actions = row([config,record])
         let width = slider(Double(thickness),Double(DrawingTool.minimumDiameter),Double(currentTool.maximumDiameter),
                            #selector(widthChanged(_:)),"Размер · [ уменьшить / ] увеличить",sliderWidth)
         brushWidthSlider = width
         let widthValue = sliderValue(strokeWidthText()); brushLabel = widthValue
         widthValue.toolTip = "Размер в пунктах: максимальный диаметр чернил или диаметр ластика"
         let pressure = NSButton(checkboxWithTitle:"Нажим",target:self,action:#selector(pressureChanged(_:)))
-        pressure.controlSize = .large; pressure.state = pressureEnabled ? .on : .off; pressureToggle = pressure
+        pressure.controlSize = .regular; pressure.state = pressureEnabled ? .on : .off; pressureToggle = pressure
         pressure.heightAnchor.constraint(equalToConstant:ToolbarStyle.height).isActive = true
-        let adjustments = group("",[
+        let toolGroup = group("",[tools,undoButton,redoButton,pressure])
+        let parameters = [
             parameter("Размер",width,widthValue),
             parameter("Плотность",opacity,opacityValue),
             parameter("Свечение",glow,glowValue),
-            pressure
-        ])
-        adjustments.spacing = 16
+            parameter("Изгиб",bend,bendValue)
+        ]
         openButton = nil
         closeCanvasButton = nil
         clearCanvasButton = clearButton
@@ -957,60 +967,88 @@ final class App: NSObject, NSApplicationDelegate, NSWindowDelegate, NSPopoverDel
             boardControls += [clearButton,close]
         }
         let canvasControls = group(isBoard ? "Холст" : (isFullScreenMode ? "Экран" : "Область"),boardControls)
-        // Put canvas controls beside the palette and recording controls.
-        // Reserve a complete row for three equal-length brush sliders.
-        func requiredWidth(_ groups:[NSView]) -> CGFloat {
-            groups.reduce(CGFloat(0)) { $0 + $1.fittingSize.width } +
-                CGFloat(max(0,groups.count-1))*ToolbarStyle.gap+20
-        }
-        let topWidth = requiredWidth([toolGroup,palette,canvasControls,actions])+ToolbarStyle.gap
-        let shortTopWidth = requiredWidth([toolGroup,palette,actions])+ToolbarStyle.gap
+        // Fixed right column, with a measured grid on the left. Both rows
+        // share exactly the same edges; parameters stay compact even on
+        // very wide monitors. Narrow displays wrap only the left column.
+        let topGroups: [NSView] = [toolGroup,palette,canvasControls]
+        let gap = ToolbarStyle.gap
+        let outer: CGFloat = 8
+        let leftBudget = max(140,available-rightWidth-gap-2*outer)
+        let topWidths = topGroups.map { ceil($0.fittingSize.width) }
+        let fullTop = topWidths.reduce(0,+)+gap*2
+        let minFour = sliderWidth*4+gap*3+14
+        let leftWidth = ceil(max(topWidths.max() ?? 0,min(leftBudget,max(fullTop,minFour))))
         var lines:[NSStackView] = []
-        var controlsWidth: CGFloat
-        if topWidth <= available {
-            lines.append(row([toolGroup,palette,canvasControls,space(),actions]))
-            controlsWidth = topWidth
-        } else if shortTopWidth <= available {
-            lines.append(row([toolGroup,palette,space(),actions]))
-            lines.append(row([canvasControls,space()]))
-            controlsWidth = max(shortTopWidth,requiredWidth([canvasControls])+ToolbarStyle.gap)
-        } else {
-            lines.append(row([toolGroup,space(),actions]))
-            if requiredWidth([palette,canvasControls])+ToolbarStyle.gap <= available {
-                lines.append(row([palette,space(),canvasControls]))
-                controlsWidth = max(requiredWidth([toolGroup,actions])+ToolbarStyle.gap,
-                                    requiredWidth([palette,canvasControls])+ToolbarStyle.gap)
-            } else {
-                lines.append(row([palette,space()]))
-                lines.append(row([canvasControls,space()]))
-                controlsWidth = max(requiredWidth([toolGroup,actions])+ToolbarStyle.gap,
-                                    requiredWidth([palette]),requiredWidth([canvasControls]))
+        var pending:[NSView] = []
+        var pendingWidth: CGFloat = 0
+        for (index,view) in topGroups.enumerated() {
+            let nextWidth = topWidths[index]+(pending.isEmpty ? 0 : gap)
+            if !pending.isEmpty && pendingWidth+nextWidth > leftWidth {
+                let line = row(pending)
+                line.distribution = .equalSpacing
+                lines.append(line)
+                pending = []; pendingWidth = 0
             }
+            pendingWidth += topWidths[index]+(pending.isEmpty ? 0 : gap)
+            pending.append(view)
         }
-        let adjustmentWidth = requiredWidth([adjustments])+ToolbarStyle.gap
-        let targetWidth = min(available,max(860,controlsWidth,adjustmentWidth))
-        let expandedWidth = sliderWidth+max(0,floor((targetWidth-adjustmentWidth)/3))
-        for constraint in sliderWidths { constraint.constant = expandedWidth }
-        lines.append(row([adjustments,space()]))
-        let stack = NSStackView(views:lines)
-        stack.orientation = .vertical; stack.alignment = .leading; stack.spacing = 5
-        stack.translatesAutoresizingMaskIntoConstraints = false
-        let minimum = ceil(max(targetWidth,stack.fittingSize.width+20))
-        let w = min(available,minimum)
-        let contentHeight = ceil(stack.fittingSize.height+16)
-        let h = contentHeight+(minimum > w ? 14 : 0)
-        let content = NSView(frame:CGRect(x:0,y:0,width:minimum,height:contentHeight))
-        content.addSubview(stack)
-        NSLayoutConstraint.activate([stack.leadingAnchor.constraint(equalTo:content.leadingAnchor,constant:10),
-            stack.trailingAnchor.constraint(equalTo:content.trailingAnchor,constant:-10),
-            stack.topAnchor.constraint(equalTo:content.topAnchor,constant:8),
-            stack.bottomAnchor.constraint(equalTo:content.bottomAnchor,constant:-8)])
-        for line in lines { line.widthAnchor.constraint(equalTo:stack.widthAnchor).isActive = true }
-        if minimum > w {
-            let scroll = NSScrollView(frame:CGRect(x:0,y:0,width:w,height:h))
+        if !pending.isEmpty {
+            let line = row(pending)
+            line.distribution = .equalSpacing
+            lines.append(line)
+        }
+        let columns = leftWidth >= minFour ? 4 : (leftWidth >= sliderWidth*2+gap+14 ? 2 : 1)
+        let compactWidth = max(sliderWidth,min(144,floor((leftWidth-14-gap*CGFloat(columns-1))/CGFloat(columns))))
+        for constraint in sliderWidths { constraint.constant = compactWidth }
+        for start in stride(from:0,to:parameters.count,by:columns) {
+            let line = group("",Array(parameters[start..<min(start+columns,parameters.count)]))
+            line.distribution = .equalSpacing
+            lines.append(line)
+        }
+        let left = NSStackView(views:lines)
+        left.orientation = .vertical; left.alignment = .leading; left.spacing = 5
+        left.widthAnchor.constraint(equalToConstant:leftWidth).isActive = true
+        for line in lines { line.widthAnchor.constraint(equalTo:left.widthAnchor).isActive = true }
+        let leftHeight = ceil(left.fittingSize.height)
+        let viewportWidth = min(leftBudget,leftWidth)
+        let scrolling = leftWidth > viewportWidth
+        let panelHeight = max(leftHeight+(scrolling ? 14 : 0),ToolbarStyle.height*2+5)
+        let leftView: NSView
+        if scrolling {
+            // Keep recording actions visible even when the display is
+            // narrower than an indivisible canvas-controls group.
+            let scroll = NSScrollView(frame:.zero)
             scroll.hasHorizontalScroller = true; scroll.autohidesScrollers = true; scroll.drawsBackground = false
-            scroll.documentView = content; p.contentView = scroll
-        } else { p.contentView = content }
+            let document = NSView(frame:CGRect(x:0,y:0,width:leftWidth,height:leftHeight))
+            left.translatesAutoresizingMaskIntoConstraints = false
+            document.addSubview(left)
+            NSLayoutConstraint.activate([left.leadingAnchor.constraint(equalTo:document.leadingAnchor),
+                left.topAnchor.constraint(equalTo:document.topAnchor)])
+            scroll.documentView = document
+            scroll.widthAnchor.constraint(equalToConstant:viewportWidth).isActive = true
+            scroll.heightAnchor.constraint(equalToConstant:panelHeight).isActive = true
+            leftView = scroll
+        } else {
+            leftView = left
+        }
+        let actionSpace = NSView()
+        actionSpace.setContentHuggingPriority(.defaultLow,for:.vertical)
+        let actions = NSStackView(views:[config,actionSpace,record])
+        actions.orientation = .vertical; actions.alignment = .centerX; actions.spacing = 3
+        actions.widthAnchor.constraint(equalToConstant:rightWidth).isActive = true
+        actions.heightAnchor.constraint(equalToConstant:panelHeight).isActive = true
+        let stack = row([leftView,actions])
+        stack.alignment = .top
+        stack.translatesAutoresizingMaskIntoConstraints = false
+        let w = viewportWidth+gap+rightWidth+2*outer
+        let h = panelHeight+2*outer
+        let content = NSView(frame:CGRect(x:0,y:0,width:w,height:h))
+        content.addSubview(stack)
+        NSLayoutConstraint.activate([stack.leadingAnchor.constraint(equalTo:content.leadingAnchor,constant:outer),
+            stack.trailingAnchor.constraint(equalTo:content.trailingAnchor,constant:-outer),
+            stack.topAnchor.constraint(equalTo:content.topAnchor,constant:outer),
+            stack.bottomAnchor.constraint(equalTo:content.bottomAnchor,constant:-outer)])
+        p.contentView = content
         p.setContentSize(CGSize(width:w,height:h))
         p.setFrameOrigin(CGPoint(x:screen.visibleFrame.midX-p.frame.width/2,y:screen.visibleFrame.maxY-p.frame.height-8))
         p.onKeyboardEvent = { [weak self] event in self?.handleDrawingKeyboard(event) ?? false }
@@ -1039,6 +1077,10 @@ final class App: NSObject, NSApplicationDelegate, NSWindowDelegate, NSPopoverDel
         effectTitle?.stringValue = erasing ? "Мягкость" : "Свечение"
         glowSlider?.toolTip = erasing ? "Мягкость края ластика" : "Интенсивность свечения чернил"
         pressureToggle?.isEnabled = currentTool == .inkBrush
+        bendSlider?.isEnabled = currentTool == .inkBrush
+        bendSlider?.doubleValue = Double(brushBend)*100
+        bendLabel?.stringValue = String(format:"%.0f%%",Double(brushBend)*100)
+        bendLabel?.textColor = currentTool == .inkBrush ? .labelColor : .secondaryLabelColor
     }
     private func chooseTool(_ tool: DrawingTool) {
         if resizeMode { finishResize() }
@@ -1089,6 +1131,13 @@ final class App: NSObject, NSApplicationDelegate, NSWindowDelegate, NSPopoverDel
             defaults.set(Double(brushSettings.effect),forKey:"glowIntensity")
         }
         glowLabel?.stringValue = String(format:"%.0f%%",Double(glowIntensity)*100)
+    }
+    @objc func bendChanged(_ sender: NSSlider) {
+        guard currentTool == .inkBrush else { return }
+        brushBend = CGFloat(max(0,min(100,sender.doubleValue))/100)
+        ink?.nibBend = brushBend
+        bendLabel?.stringValue = String(format:"%.0f%%",Double(brushBend)*100)
+        defaults.set(Double(brushBend),forKey:"brushBend")
     }
     @objc func pressureChanged(_ sender: NSButton) {
         pressureEnabled = sender.state == .on
