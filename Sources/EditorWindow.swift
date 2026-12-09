@@ -159,7 +159,8 @@ private struct EditorScreen: View {
                 HStack {
                     Button("−∞") { model.setGainDB(EditorGain.minimum) }
                     Button("0 дБ") { model.setGainDB(0) }
-                    Button("+6 дБ") { model.setGainDB(EditorGain.maximum) }
+                    Button("+6 дБ") { model.setGainDB(6) }
+                    Button("+18 дБ") { model.setGainDB(EditorGain.maximum) }
                 }.controlSize(.small)
                 if let peak = model.estimatedPeak(clip) {
                     let level = peak > 0 ? 20*log10(peak) : -60
@@ -169,7 +170,7 @@ private struct EditorScreen: View {
                 } else if clip.volume > 1 {
                     Label("Возможна перегрузка звука",systemImage:"exclamationmark.triangle").font(.caption2).foregroundStyle(.orange)
                 }
-                if clip.volume > 1 { Text("Сумма дорожек также может перегружаться.").font(.caption2).foregroundStyle(.secondary) }
+                if clip.volume > 1 { Text("Усиление до +18 дБ может вызвать искажения. Сумма дорожек также может перегружаться.").font(.caption2).foregroundStyle(.secondary) }
             }
             if clip.kind == .video {
                 Button { model.detachSelectedAudio() } label: { Label("Отделить аудио",systemImage:"waveform.path") }.controlSize(.small)

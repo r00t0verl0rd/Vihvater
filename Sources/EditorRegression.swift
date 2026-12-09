@@ -12,7 +12,12 @@ enum EditorRegression {
 
     static func run() async throws {
         try layoutChecks()
-        try check(near(EditorGain.linear(EditorGain.maximum),2) && near(EditorGain.linear(0),1) && EditorGain.linear(-60) == 0,"decibel conversion")
+        try check(near(EditorGain.linear(18),7.943282347) && near(EditorGain.linear(0),1) && EditorGain.linear(-60) == 0,"decibel conversion")
+        for db in [-60.0,-20,0,6,12,18] {
+            let gain = EditorGain.linear(db)
+            let sum = (0..<EditorGain.routeCount(EditorGain.maximumLinear)).reduce(0.0) { $0+Double(EditorGain.routeGain(gain,index:$1)) }
+            try check(near(sum,gain),"gain route sum")
+        }
         let url = URL(fileURLWithPath:"/tmp/vihvater-editor-test.mov")
         let first = EditorClip(url:url,duration:12,kind:.video,offset:2,start:2,end:6)
         let second = EditorClip(url:url,duration:5,kind:.video,offset:8,end:4)
@@ -72,23 +77,40 @@ enum EditorRegression {
         composition.size = .vertical
         composition.clips = [clip]
         let sound = try await EditorEngine.clip(wav,kind:.audio)
-        var boosted = sound; boosted.volume = 2; boosted.end = min(clip.length,sound.duration)
+        var boosted = sound; boosted.volume = EditorGain.linear(18); boosted.start = 0.55; boosted.end = min(boosted.start+clip.length,sound.duration)
         composition.clips.append(boosted)
         let rendered = try await EditorEngine.build(composition,preview:true)
         try check(rendered.video.renderSize == CGSize(width:720,height:1280),"preview dimensions")
-        try check(rendered.audio.inputParameters.count == 2,"audio gain uses synchronized tracks")
+        try check(rendered.audio.inputParameters.count == 8,"audio gain uses eight synchronized tracks")
         let generator = AVAssetImageGenerator(asset:rendered.asset)
         generator.videoComposition = rendered.video
         let image = try await generator.image(at:EditorEngine.time(0.1))
         try check(image.image.width == 720 && image.image.height == 1280,"actual rendered preview frame")
         var unity = composition; unity.clips[1].volume = 1
         let live = try await EditorEngine.build(unity,preview:true)
-        try check(live.audio.inputParameters.count == 2,"reserve live boost route at unity")
-        try check(live.routing.mix(composition).inputParameters.count == 2,"live gain updates existing routing")
+        try check(live.audio.inputParameters.count == 8,"reserve live boost routes at unity")
+        let updatedMix = live.routing.mix(composition)
+        try check(updatedMix.inputParameters.count == 8,"live gain updates existing routing")
+        var gainSum: Double = 0
+        for input in updatedMix.inputParameters {
+            var from: Float = 0; var to: Float = 0
+            var range = CMTimeRange()
+            try check(input.getVolumeRamp(for:EditorEngine.time(0.1),startVolume:&from,endVolume:&to,timeRange:&range),"read live gain")
+            gainSum += Double(from)
+        }
+        try check(near(gainSum,EditorGain.maximumLinear),"actual live mix +18 dB")
+        let quiet = folder.appendingPathComponent("quiet.wav")
+        try makeTone(quiet,amplitude:0.05)
+        var quietClip = try await EditorEngine.clip(quiet,kind:.audio)
+        quietClip.start = boosted.start; quietClip.end = boosted.end; quietClip.volume = boosted.volume
+        composition.clips[1] = quietClip
         let exported = folder.appendingPathComponent("export.mp4")
         try await EditorExporter.write(composition,to:exported,container:.mp4,codec:.h264,compression:.balanced,bitrate:800000)
         let exportedClip = try await EditorEngine.clip(exported)
         try check(exportedClip.sourceWidth == 1080 && exportedClip.sourceHeight == 1920,"export dimensions")
+        guard let exportedWave = await EditorWaveform.read(exported) else { throw EditorEngine.fail("Editor regression: exported audio missing") }
+        let peak = exportedWave.peak(from:0.05,to:0.3)
+        try check(peak > 0.20 && peak < 0.8,"exported quiet tone amplified without clipping")
         print("Editor timeline, model, waveform, geometry, export and AVFoundation regression tests passed.")
     }
 
@@ -120,7 +142,7 @@ enum EditorRegression {
         try check(near(Double(layout.geometry(size).inspectorWidth),Double(original.inspectorWidth)) && near(Double(layout.geometry(size).timelineHeight),Double(original.timelineHeight)),"reset splits")
     }
 
-    private static func makeTone(_ url: URL) throws {
+    private static func makeTone(_ url: URL,amplitude:Double = 0.5) throws {
         let rate = 8000, frames = 8000
         var data = Data()
         func ascii(_ text: String) { data.append(contentsOf:text.utf8) }
@@ -130,8 +152,8 @@ enum EditorRegression {
         short(1); short(1); word(UInt32(rate)); word(UInt32(rate*2)); short(2); short(16)
         ascii("data"); word(UInt32(frames*2))
         for i in 0..<frames {
-            let amplitude = i < frames/2 ? 0 : Int16(sin(Double(i)*2*Double.pi*440/Double(rate))*16384)
-            short(UInt16(bitPattern:amplitude))
+            let sample = i < frames/2 ? 0 : Int16(sin(Double(i)*2*Double.pi*440/Double(rate))*32767*amplitude)
+            short(UInt16(bitPattern:sample))
         }
         try data.write(to:url)
     }
