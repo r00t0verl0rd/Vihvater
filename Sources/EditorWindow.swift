@@ -2,287 +2,7 @@ import AppKit
 @preconcurrency import AVFoundation
 import AVKit
 import SwiftUI
-import UniformTypeIdentifiers
 import Combine
-
-@MainActor
-final class EditorModel: ObservableObject {
-    @Published private(set) var project = EditorProject()
-    @Published var selected: UUID?
-    @Published var preset: EditorPreset = .hevc
-    @Published var mov = false
-    // Keep UI state in Combine so standalone Command Line Tools need no SwiftUI macro plugin.
-    @Published var showReset = false
-    @Published private(set) var loading = false
-    @Published private(set) var preparing = false
-    @Published private(set) var exporting = false
-    @Published private(set) var position: Double = 0
-    @Published private(set) var playing = false
-    @Published private(set) var message = ""
-    let player = AVPlayer()
-    private var previewTask: Task<Void, Never>?
-    private var exportTask: Task<Void, Never>?
-    private var session: AVAssetExportSession?
-    private var readyProject: EditorProject?
-    private var revision = 0
-
-    var clip: EditorClip? { project.clips.first { $0.id == selected } }
-    var locked: Bool { loading || exporting }
-    var canPlay: Bool { !preparing && readyProject == project && project.duration > 0 }
-    func select(_ id: UUID) { selected = id }
-
-    func chooseVideo(window: NSWindow?) {
-        guard !locked else { return }
-        let panel = NSOpenPanel()
-        panel.allowedContentTypes = [.movie, .video]
-        panel.allowsMultipleSelection = true
-        panel.canChooseDirectories = false
-        panel.prompt = "Добавить"
-        if let window = window {
-            panel.beginSheetModal(for: window) { [weak self] response in
-                MainActor.assumeIsolated { if response == .OK { self?.addVideos(panel.urls) } }
-            }
-        }
-    }
-
-    func addVideos(_ urls: [URL]) {
-        guard !locked, !urls.isEmpty else { return }
-        loading = true
-        message = ""
-        Task {
-            var added: [EditorClip] = []
-            var errors: [String] = []
-            for url in urls {
-                do { added.append(try await EditorEngine.clip(url)) }
-                catch { errors.append(url.lastPathComponent + ": " + error.localizedDescription) }
-            }
-            loading = false
-            if !added.isEmpty {
-                project.clips.append(contentsOf: added)
-                selected = added.first?.id
-                rebuild()
-            }
-            message = errors.joined(separator: "\n")
-        }
-    }
-
-    func chooseAudio(window: NSWindow?) {
-        guard !locked else { return }
-        let panel = NSOpenPanel()
-        panel.allowedContentTypes = [.audio, .movie]
-        panel.canChooseDirectories = false
-        panel.prompt = "Добавить аудио"
-        guard let window = window else { return }
-        panel.beginSheetModal(for: window) { [weak self] response in
-            MainActor.assumeIsolated {
-                if response == .OK, let url = panel.url { self?.addAudio(url) }
-            }
-        }
-    }
-
-    private func addAudio(_ url: URL) {
-        guard !locked else { return }
-        loading = true
-        Task {
-            defer { loading = false }
-            do {
-                project.audio = try await EditorEngine.audio(url)
-                message = ""
-                rebuild()
-            } catch { message = error.localizedDescription }
-        }
-    }
-
-    func removeAudio() { guard !locked else { return }; project.audio = nil; rebuild() }
-    func setGain(_ value: Double, music: Bool) {
-        guard !locked else { return }
-        if music { project.musicVolume = value } else { project.originalVolume = value }
-        rebuild()
-    }
-    func setOffset(_ value: Double) {
-        guard !locked, project.audio != nil else { return }
-        project.audio?.offset = max(0, min(value, project.duration))
-        rebuild()
-    }
-    func trim(_ value: Double, isStart: Bool) {
-        guard !locked, let index = project.clips.firstIndex(where: { $0.id == selected }) else { return }
-        let clip = project.clips[index]
-        let minimum = min(0.1, clip.duration)
-        if isStart { project.clips[index].start = max(0, min(value, clip.end - minimum)) }
-        else { project.clips[index].end = min(clip.duration, max(value, clip.start + minimum)) }
-        rebuild()
-    }
-    func resetTrim() {
-        guard !locked, let i = project.clips.firstIndex(where: { $0.id == selected }) else { return }
-        project.clips[i].start = 0; project.clips[i].end = project.clips[i].duration
-        rebuild()
-    }
-    func removeClip() {
-        guard !locked, let i = project.clips.firstIndex(where: { $0.id == selected }) else { return }
-        project.clips.remove(at: i)
-        selected = project.clips.isEmpty ? nil : project.clips[min(i, project.clips.count - 1)].id
-        rebuild()
-    }
-    func move(_ step: Int) {
-        guard !locked, let i = project.clips.firstIndex(where: { $0.id == selected }),
-              project.clips.indices.contains(i + step) else { return }
-        project.clips.swapAt(i, i + step)
-        rebuild()
-    }
-    func split() {
-        guard !locked else { return }
-        var offset = 0.0
-        for (i, clip) in project.clips.enumerated() {
-            let at = position - offset
-            if at >= 0.1 && at <= clip.length - 0.1 {
-                let point = clip.start + at
-                let right = EditorClip(url: clip.url, duration: clip.duration, start: point, end: clip.end)
-                project.clips[i].end = point
-                project.clips.insert(right, at: i + 1)
-                selected = right.id
-                rebuild()
-                return
-            }
-            offset += clip.length
-        }
-    }
-    func clear() {
-        guard !locked else { return }
-        project = EditorProject(); selected = nil; position = 0; message = ""; rebuild()
-    }
-
-    private func rebuild() {
-        revision += 1
-        let generation = revision
-        previewTask?.cancel()
-        pause()
-        position = min(position, project.duration)
-        readyProject = nil
-        guard !project.clips.isEmpty else {
-            player.replaceCurrentItem(with: nil)
-            preparing = false
-            return
-        }
-        preparing = true
-        let snapshot = project
-        previewTask = Task { [weak self] in
-            do {
-                // Debounce drag gestures: only the last edit builds a composition.
-                try await Task.sleep(nanoseconds: 160_000_000)
-                let render = try await EditorEngine.build(snapshot)
-                try Task.checkCancellation()
-                guard let self = self, self.revision == generation else { return }
-                self.player.replaceCurrentItem(with: render.playerItem())
-                self.readyProject = snapshot
-                self.preparing = false
-                self.seek(self.position)
-            } catch {
-                guard !Task.isCancelled, let self = self, self.revision == generation else { return }
-                self.preparing = false
-                self.player.replaceCurrentItem(with: nil)
-                self.message = error.localizedDescription
-            }
-        }
-    }
-    func pause() { player.pause(); playing = false }
-    func togglePlayback() {
-        guard canPlay else { return }
-        if playing { pause() }
-        else {
-            if position >= project.duration - 0.05 { seek(0) }
-            player.play(); playing = true
-        }
-    }
-    func seek(_ value: Double) {
-        position = max(0, min(value, project.duration))
-        guard canPlay else { return }
-        player.currentItem?.cancelPendingSeeks()
-        player.seek(to: EditorEngine.time(position), toleranceBefore: .zero, toleranceAfter: .zero)
-    }
-    func tick() {
-        guard playing else { return }
-        let t = CMTimeGetSeconds(player.currentTime())
-        if t.isFinite { position = min(project.duration, max(0, t)) }
-        if position >= project.duration - 0.03 { pause() }
-    }
-
-    func chooseExport(window: NSWindow?) {
-        guard !locked, !project.clips.isEmpty, let window = window else { return }
-        let panel = NSSavePanel()
-        let useMOV = mov
-        panel.allowedContentTypes = [useMOV ? .quickTimeMovie : .mpeg4Movie]
-        panel.nameFieldStringValue = "Vihvater-edit." + (useMOV ? "mov" : "mp4")
-        panel.prompt = "Экспорт"
-        panel.beginSheetModal(for: window) { [weak self] response in
-            MainActor.assumeIsolated {
-                if response == .OK, let url = panel.url { self?.export(url, mov: useMOV) }
-            }
-        }
-    }
-
-    private func export(_ url: URL, mov: Bool) {
-        guard !locked else { return }
-        let snapshot = project
-        let sourceURLs = snapshot.clips.map { $0.url } + [snapshot.audio?.url].compactMap { $0 }
-        let destination = url.standardizedFileURL.resolvingSymlinksInPath()
-        guard !sourceURLs.contains(where: { $0.standardizedFileURL.resolvingSymlinksInPath() == destination }) else {
-            message = "Нельзя перезаписать исходный файл."; return
-        }
-        let format: AVFileType = mov ? .mov : .mp4
-        let preset = self.preset
-        let staging = url.deletingLastPathComponent().appendingPathComponent(".vihvater-" + UUID().uuidString + (mov ? ".mov" : ".mp4"))
-        let existed = FileManager.default.fileExists(atPath: url.path)
-        pause()
-        exporting = true; message = "Подготовка экспорта…"
-        exportTask = Task {
-            defer {
-                try? FileManager.default.removeItem(at: staging)
-                session = nil; exporting = false; exportTask = nil
-            }
-            do {
-                let render = try await EditorEngine.build(snapshot)
-                try Task.checkCancellation()
-                guard let encoder = AVAssetExportSession(asset: render.asset, presetName: preset.exportPreset),
-                      encoder.supportedFileTypes.contains(format) else {
-                    throw EditorEngine.fail("Этот кодек или контейнер недоступен. Попробуйте H.264 / MP4.")
-                }
-                encoder.videoComposition = render.video
-                encoder.audioMix = render.audio
-                encoder.shouldOptimizeForNetworkUse = true
-                session = encoder
-                message = "Кодирование…"
-                if #available(macOS 15.0, *) {
-                    try await encoder.export(to: staging, as: format)
-                } else {
-                    encoder.outputURL = staging
-                    encoder.outputFileType = format
-                    await withCheckedContinuation { (continuation: CheckedContinuation<Void, Never>) in
-                        encoder.exportAsynchronously { continuation.resume() }
-                    }
-                    guard encoder.status == .completed else {
-                        throw encoder.error ?? EditorEngine.fail("Экспорт прерван.")
-                    }
-                }
-                try Task.checkCancellation()
-                if existed {
-                    _ = try FileManager.default.replaceItemAt(url, withItemAt: staging)
-                } else {
-                    try FileManager.default.moveItem(at: staging, to: url)
-                }
-                message = "Сохранено: " + url.lastPathComponent
-                NSWorkspace.shared.activateFileViewerSelecting([url])
-            } catch {
-                message = Task.isCancelled ? "Экспорт отменён." : error.localizedDescription
-            }
-        }
-    }
-    func cancelExport() {
-        exportTask?.cancel()
-        if #available(macOS 15.0, *) {
-            // The async export API responds to Task cancellation.
-        } else { session?.cancelExport() }
-    }
-}
 
 private struct EditorPlayerView: NSViewRepresentable {
     let player: AVPlayer
@@ -302,198 +22,260 @@ private struct EditorPlayerView: NSViewRepresentable {
 private struct EditorScreen: View {
     @ObservedObject var model: EditorModel
     let window: () -> NSWindow?
-    private let accent = Color(red: 0.35, green: 0.58, blue: 1)
+    private let accent = Color(red: 0.39, green: 0.58, blue: 1)
     private let panel = Color(red: 0.125, green: 0.132, blue: 0.155)
-    private let clock = Timer.publish(every: 0.2, on: .main, in: .common).autoconnect()
+    private let clock = Timer.publish(every: 0.1, on: .main, in: .common).autoconnect()
 
     private func stamp(_ t: Double) -> String {
-        let seconds = Int(max(0, t) * 10)
-        return String(format: "%02d:%02d.%d", seconds / 600, (seconds / 10) % 60, seconds % 10)
+        let n = Int(max(0,t)*100)
+        return String(format: "%02d:%02d.%02d",n/6000,(n/100)%60,n%100)
     }
     private func cloud<Content: View>(@ViewBuilder _ content: () -> Content) -> some View {
-        content().padding(14)
-            .background(panel, in: RoundedRectangle(cornerRadius: 18))
-            .overlay(RoundedRectangle(cornerRadius: 18).strokeBorder(.white.opacity(0.07)))
+        content().padding(12)
+            .background(panel,in:RoundedRectangle(cornerRadius:16))
+            .overlay(RoundedRectangle(cornerRadius:16).strokeBorder(.white.opacity(0.06)))
     }
-    private func tool(_ title: String, _ symbol: String, action: @escaping () -> Void) -> some View {
-        Button(action: action) { Image(systemName: symbol).frame(width: 19, height: 19) }
-            .help(title).accessibilityLabel(title)
+    private func tool(_ title:String,_ symbol:String,action:@escaping ()->Void) -> some View {
+        Button(action:action) { Image(systemName:symbol).font(.system(size:14,weight:.medium)).frame(width:24,height:22) }
+            .buttonStyle(.borderless).help(title).accessibilityLabel(title)
+    }
+    private func heading(_ title:String) -> some View {
+        Text(title).font(.system(size:10,weight:.semibold)).tracking(1).foregroundStyle(.secondary)
+    }
+    private func control(_ title: String, _ value: String, _ range: ClosedRange<Double>, _ get: @escaping () -> Double,
+                         _ set: @escaping (Double)->Void) -> some View {
+        VStack(alignment:.leading,spacing:4) {
+            HStack { Text(title); Spacer(); Text(value).monospacedDigit().foregroundStyle(.secondary) }
+                .font(.system(size:12))
+            Slider(value:Binding(get:get,set:set),in:range)
+                .controlSize(.small)
+        }
+    }
+
+    private var toolbar: some View {
+        HStack(spacing:12) {
+            HStack(spacing:7) {
+                Image(systemName:"film.stack").foregroundStyle(accent)
+                Text("Монтаж").font(.system(size:17,weight:.semibold))
+            }
+            Divider().frame(height:22)
+            Button { model.chooseMedia(window:window()) } label: { Label("Импорт",systemImage:"plus") }
+                .buttonStyle(.bordered).disabled(model.locked)
+            tool("Открыть проект · ⌘O","folder") { model.openProject(window:window()) }.disabled(model.locked)
+            tool("Сохранить проект · ⌘S","square.and.arrow.down") { model.saveProject(window:window()) }.disabled(model.locked)
+            tool("Отменить · ⌘Z","arrow.uturn.backward") { model.undo() }.disabled(model.locked || model.undoCount == 0)
+            tool("Повторить · ⇧⌘Z","arrow.uturn.forward") { model.redo() }.disabled(model.locked || model.redoCount == 0)
+            Spacer()
+            tool("Новый проект","doc.badge.plus") { model.showReset = true }.disabled(model.locked)
+            Button { model.chooseExport(window:window()) } label: {
+                Label("Экспорт",systemImage:"square.and.arrow.up").font(.system(size:13,weight:.semibold)).padding(.horizontal,9)
+            }.buttonStyle(.borderedProminent).tint(accent).disabled(model.locked || !model.project.hasVideo)
+        }
+    }
+    private var inspector: some View {
+        ScrollView {
+            VStack(alignment:.leading,spacing:14) {
+                heading("ПРОЕКТ")
+                Picker("Разрешение",selection:Binding(get:{model.project.size},set:{model.setSize($0)})) {
+                    ForEach(EditorSize.allCases) { Text($0.rawValue).tag($0) }
+                }.labelsHidden()
+                HStack {
+                    Text("Частота").foregroundStyle(.secondary)
+                    Spacer()
+                    Picker("FPS",selection:Binding(get:{model.project.fps},set:{model.setFPS($0)})) {
+                        ForEach([24,25,30,60],id:\.self) { Text("\($0) fps").tag($0) }
+                    }.labelsHidden().frame(width:100)
+                }.font(.caption)
+                Picker("Кодек",selection:$model.preset) {
+                    ForEach(EditorPreset.allCases) { Text($0.rawValue).tag($0) }
+                }.labelsHidden()
+                Picker("Контейнер",selection:$model.mov) {
+                    Text("MP4").tag(false); Text("MOV").tag(true)
+                }.pickerStyle(.segmented).labelsHidden()
+                Divider()
+                if let clip = model.clip { clipInspector(clip) }
+                else {
+                    heading("КЛИП")
+                    Text("Выбери клип на таймлайне, чтобы изменить звук, кадр или положение.").font(.caption).foregroundStyle(.secondary)
+                }
+                Divider()
+                heading("БЫСТРЫЕ КОМАНДЫ")
+                Text("Пробел — воспроизведение\nDelete — удалить\n⇧ Delete — удалить со сдвигом\n← / → — один кадр\n⌘B — разделить\n⌘D — дублировать")
+                    .font(.system(size:11)).foregroundStyle(.secondary).lineSpacing(5)
+            }.frame(maxWidth:.infinity,alignment:.leading)
+                .padding(.trailing,4)
+        }.disabled(model.locked)
+    }
+
+    private func clipInspector(_ clip:EditorClip) -> some View {
+        VStack(alignment:.leading,spacing:12) {
+            heading(clip.kind == .video ? "ВИДЕОКЛИП" : "АУДИОКЛИП")
+            Text(clip.name).font(.system(size:13,weight:.semibold)).lineLimit(2)
+            HStack { Text("На шкале"); Spacer(); Text(stamp(clip.offset)).monospacedDigit() }.font(.caption)
+            HStack { Text("Длительность"); Spacer(); Text(stamp(clip.length)).monospacedDigit() }.font(.caption)
+            control("Громкость", "\(Int(clip.volume*100))%", 0...2,
+                    { model.clip?.volume ?? clip.volume }, { v in model.changeSelected { $0.volume = v } })
+            if clip.volume > 1 {
+                Text("Усиление +\(Int(20*log10(clip.volume))) дБ · возможна перегрузка").font(.caption2).foregroundStyle(.orange)
+            }
+            HStack {
+                Button("100%") { model.changeSelected { $0.volume = 1 } }
+                Button("200%") { model.changeSelected { $0.volume = 2 } }
+                Button { model.changeSelected { $0.volume = 0 } } label: { Image(systemName:"speaker.slash") }
+            }.controlSize(.small)
+            if clip.kind == .video {
+                Divider()
+                heading("КАДР")
+                control("Масштаб","\(Int(clip.scale*100))%",0.1...4,
+                        {model.clip?.scale ?? clip.scale},{v in model.changeSelected{$0.scale=v}})
+                control("Прозрачность","\(Int(clip.opacity*100))%",0...1,
+                        {model.clip?.opacity ?? clip.opacity},{v in model.changeSelected{$0.opacity=v}})
+                control("X",String(format:"%.0f%%",clip.x*100),-1...1,
+                        {model.clip?.x ?? clip.x},{v in model.changeSelected{$0.x=v}})
+                control("Y",String(format:"%.0f%%",clip.y*100),-1...1,
+                        {model.clip?.y ?? clip.y},{v in model.changeSelected{$0.y=v}})
+                Button("Сброс кадра") { model.changeSelected { $0.scale=1; $0.opacity=1; $0.x=0; $0.y=0 } }
+                    .controlSize(.small)
+            }
+            Divider()
+            HStack {
+                Button { model.duplicate() } label:{ Label("Копия",systemImage:"plus.square.on.square") }
+                Spacer()
+                tool("Удалить","trash") { model.removeClip() }
+            }.controlSize(.small)
+        }
+    }
+    private var preview: some View {
+        VStack(spacing:8) {
+            ZStack {
+                RoundedRectangle(cornerRadius:12).fill(.black)
+                if model.project.hasVideo {
+                    EditorPlayerView(player:model.player).clipShape(RoundedRectangle(cornerRadius:12))
+                } else {
+                    VStack(spacing:14) {
+                        Image(systemName:"film.stack").font(.system(size:38,weight:.ultraLight)).foregroundStyle(.secondary)
+                        Text("Начни с первого видео").font(.headline)
+                        Text("Перетащи файл из Finder на дорожку или открой импорт.").font(.caption).foregroundStyle(.secondary)
+                        Button { model.chooseMedia(window:window(),kind:.video) } label: { Label("Добавить видео",systemImage:"plus") }
+                            .buttonStyle(.borderedProminent).tint(accent)
+                    }
+                }
+                if model.loading || model.preparing {
+                    ProgressView().controlSize(.small).padding(10).background(.regularMaterial,in:Capsule())
+                        .frame(maxWidth:.infinity,maxHeight:.infinity,alignment:.topTrailing).padding(10)
+                }
+            }.frame(maxWidth:.infinity,maxHeight:.infinity)
+            HStack(spacing:14) {
+                Text(stamp(model.position)).font(.system(size:12,weight:.medium,design:.monospaced))
+                Spacer()
+                tool("К началу","backward.end.fill") { model.pause(); model.seek(0) }
+                tool("Предыдущий кадр","backward.frame.fill") { model.pause(); model.seek(model.position-1/Double(model.project.fps)) }
+                Button { model.togglePlayback() } label: {
+                    Image(systemName:model.playing ? "pause.fill":"play.fill").frame(width:32,height:24)
+                }.buttonStyle(.borderedProminent).tint(accent).disabled(!model.canPlay)
+                tool("Следующий кадр","forward.frame.fill") { model.pause(); model.seek(model.position+1/Double(model.project.fps)) }
+                tool("К концу","forward.end.fill") { model.pause(); model.seek(model.project.duration) }
+                Spacer()
+                Text(stamp(model.project.duration)).font(.system(size:12,design:.monospaced)).foregroundStyle(.secondary)
+            }
+        }
+    }
+    private var timelineToolbar: some View {
+        HStack(spacing:9) {
+            heading("ТАЙМЛАЙН")
+            Menu {
+                Button("Импорт видео") { model.chooseMedia(window:window(),kind:.video) }
+                Button("Импорт аудио") { model.chooseMedia(window:window(),kind:.audio) }
+                Divider()
+                Button("Видеодорожка") { model.addLane(.video) }.disabled(model.project.videoLanes >= 24)
+                Button("Аудиодорожка") { model.addLane(.audio) }.disabled(model.project.audioLanes >= 24)
+            } label:{ Label("Добавить",systemImage:"plus") }.disabled(model.locked)
+            tool("Разделить · ⌘B","scissors") { model.split() }.disabled(model.locked)
+            tool("Удалить со сдвигом · ⇧Delete","arrow.left.to.line") { model.rippleDelete() }.disabled(model.locked || model.clip == nil)
+            Toggle(isOn:$model.snap) { Image(systemName:"magnet") }.toggleStyle(.button).help("Привязка клипов к границам и курсору")
+            Spacer()
+            Image(systemName:"minus.magnifyingglass").foregroundStyle(.secondary)
+            Slider(value:$model.zoom,in:2...180).frame(width:110)
+            Image(systemName:"plus.magnifyingglass").foregroundStyle(.secondary)
+            tool("Показать весь монтаж","arrow.left.and.right") { model.fitTimeline(width:Double(window()?.contentView?.bounds.width ?? 1000)-44) }
+        }.controlSize(.small)
     }
     var body: some View {
-        VStack(spacing: 12) {
-            HStack(spacing: 12) {
-                Image(systemName: "film").foregroundStyle(accent).font(.system(size: 20, weight: .semibold))
-                Text("Монтаж").font(.system(size: 19, weight: .semibold))
-                Button { model.chooseVideo(window: window()) } label: { Label("Видео", systemImage: "plus") }
-                    .disabled(model.locked)
-                Button { model.chooseAudio(window: window()) } label: { Label("Аудио", systemImage: "waveform") }
-                    .disabled(model.locked)
-                Spacer()
-                tool("Очистить проект", "trash") { model.showReset = true }
-                    .disabled(model.locked || model.project.clips.isEmpty && model.project.audio == nil)
-                Picker("Кодек", selection: $model.preset) {
-                    ForEach(EditorPreset.allCases) { Text($0.rawValue).tag($0) }
-                }.labelsHidden().frame(width: 155).disabled(model.locked)
-                Picker("Контейнер", selection: $model.mov) {
-                    Text("MP4").tag(false); Text("MOV").tag(true)
-                }.labelsHidden().frame(width: 80).disabled(model.locked)
-                Button { model.chooseExport(window: window()) } label: {
-                    Label("Экспорт", systemImage: "square.and.arrow.up").padding(.horizontal, 6)
-                }.buttonStyle(.borderedProminent).tint(accent).disabled(model.locked || model.project.clips.isEmpty)
-            }
-            HStack(alignment: .top, spacing: 12) {
-                cloud {
-                    ScrollView {
-                        VStack(alignment: .leading, spacing: 15) {
-                            Text("КЛИП").font(.caption.weight(.semibold)).foregroundStyle(.secondary)
-                            if let clip = model.clip {
-                                Text(clip.name).font(.headline).lineLimit(2)
-                                VStack(alignment: .leading, spacing: 5) {
-                                    HStack { Text("Начало"); Spacer(); Text(stamp(clip.start)).monospacedDigit() }
-                                    Slider(value: Binding(get: { clip.start }, set: { model.trim($0, isStart: true) }), in: 0...clip.duration)
-                                    HStack { Text("Конец"); Spacer(); Text(stamp(clip.end)).monospacedDigit() }
-                                    Slider(value: Binding(get: { clip.end }, set: { model.trim($0, isStart: false) }), in: 0...clip.duration)
-                                    HStack { Text("Длительность").foregroundStyle(.secondary); Spacer(); Text(stamp(clip.length)).monospacedDigit() }
-                                }
-                                HStack {
-                                    Button("Сброс") { model.resetTrim() }
-                                    Spacer()
-                                    tool("Удалить клип", "trash") { model.removeClip() }
-                                }
-                            } else { Text("Выберите клип на дорожке").foregroundStyle(.secondary) }
-                            Divider()
-                            Text("ЗВУК").font(.caption.weight(.semibold)).foregroundStyle(.secondary)
-                            Text("Оригинал · " + String(Int(model.project.originalVolume * 100)) + "%")
-                            Slider(value: Binding(get: { model.project.originalVolume }, set: { model.setGain($0, music: false) }), in: 0...1)
-                            if let audio = model.project.audio {
-                                HStack {
-                                    Text(audio.url.lastPathComponent).lineLimit(2)
-                                    Spacer()
-                                    tool("Удалить аудио", "xmark") { model.removeAudio() }
-                                }
-                                Text("Громкость · " + String(Int(model.project.musicVolume * 100)) + "%")
-                                Slider(value: Binding(get: { model.project.musicVolume }, set: { model.setGain($0, music: true) }), in: 0...1)
-                                Text("Смещение · " + stamp(audio.offset))
-                                Slider(value: Binding(get: { min(audio.offset, model.project.duration) }, set: { model.setOffset($0) }), in: 0...max(0.01, model.project.duration))
-                            } else { Button("Добавить аудио") { model.chooseAudio(window: window()) } }
-                        }.frame(maxWidth: .infinity, alignment: .leading)
-                    }.disabled(model.locked)
-                }.frame(width: 236)
-                cloud {
-                    ZStack {
-                        RoundedRectangle(cornerRadius: 13).fill(.black)
-                        if !model.project.clips.isEmpty {
-                            EditorPlayerView(player: model.player).clipShape(RoundedRectangle(cornerRadius: 13))
-                        } else {
-                            VStack(spacing: 14) {
-                                Image(systemName: "film.stack").font(.system(size: 38, weight: .light)).foregroundStyle(.secondary)
-                                Text("Добавьте видео для монтажа").font(.headline)
-                                Button("Открыть видео") { model.chooseVideo(window: window()) }.buttonStyle(.borderedProminent).tint(accent)
-                            }
-                        }
-                        if model.preparing || model.loading {
-                            ProgressView().controlSize(.small).padding(12)
-                                .background(.regularMaterial, in: Capsule())
-                                .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topTrailing).padding(12)
-                        }
-                    }.frame(maxWidth: .infinity, maxHeight: .infinity)
-                }
-            }.frame(maxHeight: .infinity)
+        VStack(spacing:10) {
+            toolbar.padding(.horizontal,4)
+            HSplitView {
+                cloud { preview }.frame(minWidth:450,maxWidth:.infinity,maxHeight:.infinity)
+                cloud { inspector }.frame(minWidth:240,idealWidth:260,maxWidth:340,maxHeight:.infinity)
+            }.frame(minHeight:220,maxHeight:.infinity)
             cloud {
-                VStack(spacing: 10) {
-                    HStack {
-                        tool("К началу", "backward.end.fill") { model.seek(0) }
-                        tool(model.playing ? "Пауза" : "Воспроизвести", model.playing ? "pause.fill" : "play.fill") { model.togglePlayback() }
-                            .disabled(!model.canPlay)
-                        Text(stamp(model.position) + " / " + stamp(model.project.duration)).monospacedDigit().foregroundStyle(.secondary)
-                        Spacer()
-                        tool("Разделить в позиции курсора", "scissors") { model.split() }.disabled(model.locked || model.project.clips.isEmpty)
-                        tool("Переместить влево", "arrow.left") { model.move(-1) }.disabled(model.locked || model.clip == nil)
-                        tool("Переместить вправо", "arrow.right") { model.move(1) }.disabled(model.locked || model.clip == nil)
-                    }
-                    Slider(value: Binding(get: { model.position }, set: { model.seek($0) }), in: 0...max(0.01, model.project.duration))
-                        .disabled(!model.canPlay)
-                    GeometryReader { geo in
-                        ScrollView(.horizontal, showsIndicators: true) {
-                            VStack(alignment: .leading, spacing: 6) {
-                                HStack(spacing: 4) {
-                                    ForEach(model.project.clips) { clip in
-                                        Button { model.select(clip.id) } label: {
-                                            HStack(spacing: 5) {
-                                                Image(systemName: "film")
-                                                Text(clip.name).lineLimit(1)
-                                                Spacer(minLength: 0)
-                                            }.font(.caption.weight(.medium))
-                                                .padding(8)
-                                                .frame(width: max(86, (geo.size.width - 4 * CGFloat(max(0, model.project.clips.count - 1))) * CGFloat(clip.length / max(0.01, model.project.duration))), height: 42)
-                                                .background(accent.opacity(model.selected == clip.id ? 0.55 : 0.22), in: RoundedRectangle(cornerRadius: 9))
-                                                .overlay(RoundedRectangle(cornerRadius: 9).strokeBorder(accent.opacity(model.selected == clip.id ? 1 : 0.3)))
-                                        }.buttonStyle(.plain)
-                                    }
-                                    if model.project.clips.isEmpty {
-                                        Text("Дорожка видео").foregroundStyle(.secondary).frame(width: max(100, geo.size.width), height: 42)
-                                    }
-                                }
-                                if let audio = model.project.audio {
-                                    let total = max(0.01, model.project.duration)
-                                    let start = min(total, audio.offset)
-                                    let length = min(max(0, total - start), audio.duration)
-                                    HStack(spacing: 0) {
-                                        Color.clear.frame(width: geo.size.width * CGFloat(start / total))
-                                        Label(audio.url.lastPathComponent, systemImage: "waveform").lineLimit(1).font(.caption)
-                                            .padding(.horizontal, 8)
-                                            .frame(width: max(1, geo.size.width * CGFloat(length / total)), height: 28, alignment: .leading)
-                                            .background(Color.purple.opacity(0.36), in: RoundedRectangle(cornerRadius: 7))
-                                            .clipped()
-                                    }
-                                }
-                            }
-                        }
-                    }.frame(height: model.project.audio == nil ? 52 : 84)
+                VStack(spacing:7) {
+                    timelineToolbar
+                    EditorTimelineView(model:model)
+                        .frame(minHeight:190,idealHeight:310,maxHeight:390)
+                        .clipShape(RoundedRectangle(cornerRadius:9))
                 }
             }
             if model.exporting || !model.message.isEmpty {
-                HStack(spacing: 8) {
+                HStack(spacing:8) {
                     if model.exporting { ProgressView().controlSize(.small) }
-                    Text(model.message).font(.caption).lineLimit(3).textSelection(.enabled)
+                    Text(model.message).font(.caption).lineLimit(2).textSelection(.enabled)
                     Spacer()
                     if model.exporting { Button("Отмена") { model.cancelExport() } }
-                }.padding(.horizontal, 8)
+                }.padding(.horizontal,8)
             }
-        }.padding(16)
-            .background(Color(red: 0.077, green: 0.083, blue: 0.1))
+        }.padding(12)
+            .background(Color(red:0.077,green:0.083,blue:0.1))
             .preferredColorScheme(.dark)
             .tint(accent)
             .onReceive(clock) { _ in model.tick() }
             .onDisappear { model.pause() }
-            .confirmationDialog("Очистить монтаж? Исходные файлы останутся.", isPresented: $model.showReset, titleVisibility: .visible) {
-                Button("Очистить", role: .destructive) { model.clear() }
+            .confirmationDialog("Очистить монтаж? Исходные файлы останутся.",isPresented:$model.showReset,titleVisibility:.visible) {
+                Button("Очистить",role:.destructive) { model.clear() }
             }
+    }
+}
+
+@MainActor
+private final class EditorKeyWindow: NSWindow {
+    var shortcut: ((NSEvent)->Bool)?
+    override func sendEvent(_ event:NSEvent) {
+        if event.type == .keyDown, event.modifierFlags.contains(.command), shortcut?(event) == true { return }
+        super.sendEvent(event)
     }
 }
 
 @MainActor
 final class EditorWindow: NSWindowController, NSWindowDelegate {
     let model = EditorModel()
-    var didClose: (() -> Void)?
+    var didClose:(()->Void)?
     init() {
-        let w = NSWindow(contentRect: NSRect(x: 0, y: 0, width: 1100, height: 710),
-                         styleMask: [.titled, .closable, .resizable],
-                         backing: .buffered, defer: false)
-        super.init(window: w)
+        let w = EditorKeyWindow(contentRect:NSRect(x:0,y:0,width:1240,height:840),
+                         styleMask:[.titled,.closable,.resizable],backing:.buffered,defer:false)
+        super.init(window:w)
         w.title = "Видеоредактор"
         w.titleVisibility = .hidden
         w.titlebarAppearsTransparent = true
-        // Keep traffic lights separate from the editor's toolbar.
-        w.appearance = NSAppearance(named: .darkAqua)
-        w.backgroundColor = NSColor(srgbRed: 0.077, green: 0.083, blue: 0.1, alpha: 1)
-        w.minSize = NSSize(width: 840, height: 540)
+        w.appearance = NSAppearance(named:.darkAqua)
+        w.backgroundColor = NSColor(srgbRed:0.077,green:0.083,blue:0.1,alpha:1)
+        w.minSize = NSSize(width:840,height:600)
         w.isReleasedWhenClosed = false
         w.delegate = self
-        w.contentView = NSHostingView(rootView: EditorScreen(model: model, window: { [weak w] in w }))
+        w.contentView = NSHostingView(rootView:EditorScreen(model:model,window:{[weak w] in w}))
+        w.shortcut = { [weak self,weak w] event in
+            guard let self = self, let key = event.charactersIgnoringModifiers?.lowercased() else { return false }
+            switch key {
+            case "z": if event.modifierFlags.contains(.shift) { self.model.redo() } else { self.model.undo() }
+            case "d": self.model.duplicate()
+            case "b": self.model.split()
+            case "s": self.model.saveProject(window:w)
+            case "o": self.model.openProject(window:w)
+            default: return false
+            }
+            return true
+        }
         w.center()
     }
-    required init?(coder: NSCoder) { fatalError("EditorWindow is created programmatically") }
-    func windowShouldClose(_ sender: NSWindow) -> Bool { !model.exporting && !model.loading }
-    func windowWillClose(_ notification: Notification) { model.pause(); didClose?() }
+    required init?(coder:NSCoder) { fatalError("EditorWindow is created programmatically") }
+    func windowShouldClose(_ sender:NSWindow)->Bool { !model.exporting && !model.loading }
+    func windowWillClose(_ notification:Notification) { model.pause(); didClose?() }
 }
