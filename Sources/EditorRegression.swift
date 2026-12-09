@@ -1,0 +1,138 @@
+import AppKit
+@preconcurrency import AVFoundation
+import CoreMedia
+import CoreVideo
+
+@MainActor
+enum EditorRegression {
+    private static func check(_ condition: @autoclosure () -> Bool, _ message: String) throws {
+        if !condition() { throw EditorEngine.fail("Editor regression: " + message) }
+    }
+    private static func near(_ a: Double,_ b: Double) -> Bool { abs(a-b)<0.0001 }
+
+    static func run() async throws {
+        let url = URL(fileURLWithPath:"/tmp/vihvater-editor-test.mov")
+        let first = EditorClip(url:url,duration:12,kind:.video,offset:2,start:2,end:6)
+        let second = EditorClip(url:url,duration:5,kind:.video,offset:8,end:4)
+        var project = EditorProject()
+        project.clips = [first,second]
+        try check(project.validated(),"valid project")
+        var proposed = first; proposed.id = UUID()
+        try check(near(project.availableOffset(for:proposed,requested:3),12),"overlap import placement")
+        try check(near(project.nearestOffset(for:first,requested:7),4),"move to nearest free slot")
+        let extended = project.boundedTrim(first,leading:false,target:9)
+        try check(near(extended.finish,8) && project.isValid(extended),"trim right at neighbour")
+        let leading = project.boundedTrim(first,leading:true,target:-5)
+        try check(near(leading.offset,0) && near(leading.start,0) && project.isValid(leading),"trim left at media boundary")
+        var upper = first; upper.lane = 1; upper.id = UUID()
+        try check(project.isValid(upper),"separate video lanes overlap")
+        var portrait = first; portrait.sourceWidth = 1080; portrait.sourceHeight = 1920
+        let box = portrait.frame(in:CGSize(width:1920,height:1080),source:CGSize(width:1080,height:1920))
+        try check(near(box.height,1080) && near(box.width,607.5) && near(box.midX,960),"portrait fit geometry")
+        let restored = try JSONDecoder().decode(EditorProject.self,from:JSONEncoder().encode(project))
+        try check(restored == project,"project serialization")
+        var audioProject = EditorProject()
+        let audio = EditorClip(url:url,duration:6,kind:.audio,offset:1,end:4,volume:2)
+        audioProject.clips = [audio]
+        let model = EditorModel(project:audioProject)
+        let scroll = EditorTimelineScroll(model:model)
+        scroll.frame = CGRect(x:0,y:0,width:800,height:300)
+        scroll.layout()
+        model.select(audio.id); model.seek(3)
+        try await Task.sleep(nanoseconds:80_000_000)
+        try check(near(scroll.lastPosition,3),"native timeline refresh from model")
+        model.split()
+        try check(model.project.clips.count == 2 && model.project.validated(),"split at playhead")
+        model.undo()
+        try check(model.project == audioProject,"undo split")
+        model.redo()
+        try check(model.project.clips.count == 2,"redo split")
+        model.select(audio.id); model.rippleDelete()
+        try check(model.project.clips.count == 1 && near(model.project.clips[0].offset,1),"ripple deletion")
+        model.seek(100)
+        try check(near(model.position,model.project.duration),"seek clamping")
+        model.clear()
+        try check(model.project.clips.isEmpty && model.position == 0,"clear resets playhead")
+
+        let folder = FileManager.default.temporaryDirectory.appendingPathComponent("vihvater-tests-"+UUID().uuidString)
+        try FileManager.default.createDirectory(at:folder,withIntermediateDirectories:true)
+        defer { try? FileManager.default.removeItem(at:folder) }
+        let wav = folder.appendingPathComponent("tone.wav")
+        try makeTone(wav)
+        guard let waveform = await EditorWaveform.read(wav) else { throw EditorEngine.fail("Editor regression: PCM decode") }
+        try check(waveform.peak(from:0.02,to:0.45)<0.01,"silent waveform interval")
+        try check(waveform.peak(from:0.55,to:0.98)>0.4,"real waveform amplitude")
+        let video = folder.appendingPathComponent("video.mov")
+        try await makeVideo(video)
+        let clip = try await EditorEngine.clip(video)
+        try check(clip.sourceWidth == 320 && clip.sourceHeight == 240,"source dimensions")
+        var composition = EditorProject()
+        composition.size = .vertical
+        composition.clips = [clip]
+        let sound = try await EditorEngine.clip(wav,kind:.audio)
+        var boosted = sound; boosted.volume = 2; boosted.end = min(clip.length,sound.duration)
+        composition.clips.append(boosted)
+        let rendered = try await EditorEngine.build(composition,preview:true)
+        try check(rendered.video.renderSize == CGSize(width:720,height:1280),"preview dimensions")
+        let tracks = try await rendered.asset.loadTracks(withMediaType:.audio)
+        try check(tracks.count == 2,"audio gain uses synchronized tracks")
+        let generator = AVAssetImageGenerator(asset:rendered.asset)
+        generator.videoComposition = rendered.video
+        let image = try await generator.image(at:EditorEngine.time(0.1))
+        try check(image.image.width == 720 && image.image.height == 1280,"actual rendered preview frame")
+        print("Editor timeline, model, waveform, geometry and AVFoundation regression tests passed.")
+    }
+
+    private static func makeTone(_ url: URL) throws {
+        let rate = 8000, frames = 8000
+        var data = Data()
+        func ascii(_ text: String) { data.append(contentsOf:text.utf8) }
+        func short(_ value: UInt16) { var v = value.littleEndian; withUnsafeBytes(of:&v) { data.append(contentsOf:$0) } }
+        func word(_ value: UInt32) { var v = value.littleEndian; withUnsafeBytes(of:&v) { data.append(contentsOf:$0) } }
+        ascii("RIFF"); word(UInt32(36+frames*2)); ascii("WAVEfmt "); word(16)
+        short(1); short(1); word(UInt32(rate)); word(UInt32(rate*2)); short(2); short(16)
+        ascii("data"); word(UInt32(frames*2))
+        for i in 0..<frames {
+            let amplitude = i < frames/2 ? 0 : Int16(sin(Double(i)*2*Double.pi*440/Double(rate))*16384)
+            short(UInt16(bitPattern:amplitude))
+        }
+        try data.write(to:url)
+    }
+
+    private static func makeVideo(_ url:URL) async throws {
+        let writer = try AVAssetWriter(outputURL:url,fileType:.mov)
+        let input = AVAssetWriterInput(mediaType:.video,outputSettings:[
+            AVVideoCodecKey:AVVideoCodecType.h264,AVVideoWidthKey:320,AVVideoHeightKey:240
+        ])
+        guard writer.canAdd(input) else { throw EditorEngine.fail("Editor regression: test encoder unavailable") }
+        writer.add(input)
+        guard writer.startWriting() else { throw writer.error ?? EditorEngine.fail("Editor regression: test writer") }
+        writer.startSession(atSourceTime:.zero)
+        var pixel: CVPixelBuffer?
+        guard CVPixelBufferCreate(kCFAllocatorDefault,320,240,kCVPixelFormatType_32BGRA,nil,&pixel) == kCVReturnSuccess,let pixel = pixel else {
+            throw EditorEngine.fail("Editor regression: pixel buffer")
+        }
+        CVPixelBufferLockBaseAddress(pixel,[])
+        if let base = CVPixelBufferGetBaseAddress(pixel) { memset(base,0,CVPixelBufferGetBytesPerRow(pixel)*240) }
+        CVPixelBufferUnlockBaseAddress(pixel,[])
+        var format: CMVideoFormatDescription?
+        guard CMVideoFormatDescriptionCreateForImageBuffer(allocator:kCFAllocatorDefault,imageBuffer:pixel,formatDescriptionOut:&format) == noErr,let format = format else {
+            throw EditorEngine.fail("Editor regression: sample format")
+        }
+        for i in 0..<12 {
+            var attempts = 0
+            while !input.isReadyForMoreMediaData && writer.status == .writing && attempts < 300 {
+                attempts += 1; try await Task.sleep(nanoseconds:10_000_000)
+            }
+            var timing = CMSampleTimingInfo(duration:CMTime(value:1,timescale:30),presentationTimeStamp:CMTime(value:Int64(i),timescale:30),decodeTimeStamp:.invalid)
+            var sample: CMSampleBuffer?
+            guard input.isReadyForMoreMediaData,
+                  CMSampleBufferCreateReadyWithImageBuffer(allocator:kCFAllocatorDefault,imageBuffer:pixel,formatDescription:format,sampleTiming:&timing,sampleBufferOut:&sample) == noErr,
+                  let sample = sample,input.append(sample) else { throw writer.error ?? EditorEngine.fail("Editor regression: append test frame") }
+        }
+        input.markAsFinished()
+        writer.endSession(atSourceTime:CMTime(value:12,timescale:30))
+        await withCheckedContinuation { (c:CheckedContinuation<Void,Never>) in writer.finishWriting { c.resume() } }
+        guard writer.status == .completed else { throw writer.error ?? EditorEngine.fail("Editor regression: finalize test video") }
+    }
+}

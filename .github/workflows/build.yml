@@ -31,6 +31,8 @@ jobs:
         run: Vihvater.app/Contents/MacOS/Vihvater --test-ink
       - name: Pen settings target/action regression test
         run: Vihvater.app/Contents/MacOS/Vihvater --test-pen-ui
+      - name: Editor timeline, geometry and audio regression tests
+        run: Vihvater.app/Contents/MacOS/Vihvater --test-editor
       - name: Verify native executable and signature
         run: |
           archs="$(xcrun lipo -archs Vihvater.app/Contents/MacOS/Vihvater)"

@@ -18,13 +18,31 @@ private struct EditorPlayerView: NSViewRepresentable {
     }
 }
 
+private struct EditorFrameDiagram: View {
+    let canvas: CGSize
+    let frame: CGRect
+    var body: some View {
+        GeometryReader { geo in
+            let factor = min(max(1,geo.size.width-8)/canvas.width,max(1,geo.size.height-8)/canvas.height)
+            let width = canvas.width*factor
+            let height = canvas.height*factor
+            ZStack(alignment:.topLeading) {
+                Rectangle().fill(.black.opacity(0.5))
+                Rectangle().fill(.blue.opacity(0.18)).overlay(Rectangle().strokeBorder(.blue,lineWidth:1))
+                    .frame(width:max(1,frame.width*factor),height:max(1,frame.height*factor))
+                    .position(x:frame.midX*factor,y:frame.midY*factor)
+            }.frame(width:width,height:height).clipped().overlay(Rectangle().strokeBorder(.white.opacity(0.6),lineWidth:1))
+                .position(x:geo.size.width/2,y:geo.size.height/2)
+        }
+    }
+}
+
 @MainActor
 private struct EditorScreen: View {
     @ObservedObject var model: EditorModel
     let window: () -> NSWindow?
     private let accent = Color(red: 0.39, green: 0.58, blue: 1)
     private let panel = Color(red: 0.125, green: 0.132, blue: 0.155)
-    private let clock = Timer.publish(every: 0.1, on: .main, in: .common).autoconnect()
 
     private func stamp(_ t: Double) -> String {
         let n = Int(max(0,t)*100)
@@ -75,6 +93,7 @@ private struct EditorScreen: View {
         ScrollView {
             VStack(alignment:.leading,spacing:14) {
                 heading("ПРОЕКТ")
+                Text(model.canvasLabel).font(.system(size:16,weight:.semibold,design:.monospaced))
                 Picker("Разрешение",selection:Binding(get:{model.project.size},set:{model.setSize($0)})) {
                     ForEach(EditorSize.allCases) { Text($0.rawValue).tag($0) }
                 }.labelsHidden()
@@ -112,6 +131,9 @@ private struct EditorScreen: View {
             Text(clip.name).font(.system(size:13,weight:.semibold)).lineLimit(2)
             HStack { Text("На шкале"); Spacer(); Text(stamp(clip.offset)).monospacedDigit() }.font(.caption)
             HStack { Text("Длительность"); Spacer(); Text(stamp(clip.length)).monospacedDigit() }.font(.caption)
+            if clip.kind == .video && clip.audioDetached == true {
+                Label("Звук на отдельной дорожке",systemImage:"waveform").font(.caption).foregroundStyle(.secondary)
+            } else {
             control("Громкость", "\(Int(clip.volume*100))%", 0...2,
                     Binding(get: { model.clip?.volume ?? clip.volume }, set: { v in model.changeSelected { $0.volume = v } }))
             if clip.volume > 1 {
@@ -123,8 +145,20 @@ private struct EditorScreen: View {
                 Button { model.changeSelected { $0.volume = 0 } } label: { Image(systemName:"speaker.slash") }
             }.controlSize(.small)
             if clip.kind == .video {
+                Button { model.detachSelectedAudio() } label: { Label("Отделить аудио",systemImage:"waveform.path") }.controlSize(.small)
+            }
+            }
+            if clip.kind == .video {
                 Divider()
                 heading("КАДР")
+                if let source = model.sourceSize(clip) {
+                    let frame = clip.frame(in:model.canvasSize,source:source)
+                    VStack(alignment:.leading,spacing:5) {
+                        HStack { Text("Исходник"); Spacer(); Text(EditorModel.sizeLabel(source)).monospacedDigit() }
+                        HStack { Text("На холсте"); Spacer(); Text(EditorModel.sizeLabel(frame.size)).monospacedDigit() }
+                    }.font(.caption)
+                    EditorFrameDiagram(canvas:model.canvasSize,frame:frame).frame(height:70)
+                } else { Text("Чтение разрешения…").font(.caption).foregroundStyle(.secondary) }
                 control("Масштаб","\(Int(clip.scale*100))%",0.1...4,
                         Binding(get: {model.clip?.scale ?? clip.scale}, set: {v in model.changeSelected{$0.scale=v}}))
                 control("Прозрачность","\(Int(clip.opacity*100))%",0...1,
@@ -146,10 +180,43 @@ private struct EditorScreen: View {
     }
     private var preview: some View {
         VStack(spacing:8) {
+            HStack {
+                heading("ХОЛСТ")
+                Text(model.canvasLabel).font(.system(size:12,weight:.medium,design:.monospaced))
+                Spacer()
+                Toggle(isOn:$model.showGuides) { Label("Границы",systemImage:"viewfinder") }.toggleStyle(.button).controlSize(.small).help("Показать границы видеослоёв; не влияет на экспорт")
+            }
             ZStack {
                 RoundedRectangle(cornerRadius:12).fill(.black)
                 if model.project.hasVideo {
-                    EditorPlayerView(player:model.player).clipShape(RoundedRectangle(cornerRadius:12))
+                    GeometryReader { geo in
+                        let canvas = model.canvasSize
+                        let scale = min(max(1,geo.size.width-24)/canvas.width,max(1,geo.size.height-24)/canvas.height)
+                        let width = canvas.width*scale
+                        let height = canvas.height*scale
+                        ZStack(alignment:.topLeading) {
+                            EditorPlayerView(player:model.player).frame(width:width,height:height)
+                            if model.showGuides {
+                                Rectangle().strokeBorder(Color.white.opacity(0.55),lineWidth:1)
+                                ForEach(model.project.clips.filter { clip in
+                                    clip.kind == .video && !model.project.hiddenVideo.contains(clip.lane) &&
+                                    clip.offset <= model.position && clip.finish > min(model.position,max(0,model.project.duration-0.001))
+                                }) { clip in
+                                    if let source = model.sourceSize(clip) {
+                                        let frame = clip.frame(in:canvas,source:source)
+                                        let color = model.selected == clip.id ? Color.blue : Color.white.opacity(0.6)
+                                        ZStack(alignment:.topLeading) {
+                                            Rectangle().strokeBorder(color,style:StrokeStyle(lineWidth:1.5,dash:[5,3]))
+                                            Text(EditorModel.sizeLabel(source)).font(.system(size:10,weight:.medium,design:.monospaced))
+                                                .padding(3).background(.black.opacity(0.72),in:RoundedRectangle(cornerRadius:4)).padding(4)
+                                        }.frame(width:max(1,frame.width*scale),height:max(1,frame.height*scale))
+                                            .position(x:frame.midX*scale,y:frame.midY*scale)
+                                    }
+                                }
+                            }
+                        }.frame(width:width,height:height).clipped()
+                            .position(x:geo.size.width/2,y:geo.size.height/2)
+                    }
                 } else {
                     VStack(spacing:14) {
                         Image(systemName:"film.stack").font(.system(size:38,weight:.ultraLight)).foregroundStyle(.secondary)
@@ -226,8 +293,7 @@ private struct EditorScreen: View {
             .background(Color(red:0.077,green:0.083,blue:0.1))
             .preferredColorScheme(.dark)
             .tint(accent)
-            .onReceive(clock) { _ in model.tick() }
-            .onDisappear { model.pause() }
+            .onReceive(model.clock) { _ in model.tick() }
             .confirmationDialog("Очистить монтаж? Исходные файлы останутся.",isPresented:$model.showReset,titleVisibility:.visible) {
                 Button("Очистить",role:.destructive) { model.clear() }
             }

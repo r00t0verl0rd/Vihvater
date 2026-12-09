@@ -1810,6 +1810,15 @@ struct Vihvater {
             return
         }
         let app = NSApplication.shared
+        if CommandLine.arguments.contains("--test-editor") {
+            app.setActivationPolicy(.accessory)
+            Task { @MainActor in
+                do { try await EditorRegression.run(); exit(0) }
+                catch { fputs(error.localizedDescription+"\n",stderr); exit(1) }
+            }
+            app.run()
+            return
+        }
         if CommandLine.arguments.contains("--test-pen-ui") {
             app.setActivationPolicy(.accessory)
             do { try App.runPenUITest() }

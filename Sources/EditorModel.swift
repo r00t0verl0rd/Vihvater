@@ -3,6 +3,14 @@ import AppKit
 import UniformTypeIdentifiers
 import Combine
 
+struct EditorPendingImport: Identifiable {
+    let id = UUID()
+    let url: URL
+    let kind: EditorKind
+    let lane: Int
+    let offset: Double
+}
+
 @MainActor
 final class EditorModel: ObservableObject {
     @Published private(set) var project = EditorProject()
@@ -11,8 +19,11 @@ final class EditorModel: ObservableObject {
     @Published var mov = false
     @Published var showReset = false
     @Published var snap = true
+    @Published var showGuides = true
+    @Published private(set) var sourceSizes: [UUID: CGSize] = [:]
     @Published var zoom: Double = 60
     @Published private(set) var loading = false
+    @Published private(set) var pending: [EditorPendingImport] = []
     @Published private(set) var preparing = false
     @Published private(set) var exporting = false
     @Published private(set) var position: Double = 0
@@ -21,25 +32,43 @@ final class EditorModel: ObservableObject {
     @Published private(set) var undoCount = 0
     @Published private(set) var redoCount = 0
     let player = AVPlayer()
+    let clock = Timer.publish(every: 1.0/30, on: .main, in: .common).autoconnect()
+    private var lastScrub = -Double.infinity
     private var previewTask: Task<Void, Never>?
     private var exportTask: Task<Void, Never>?
     private var session: AVAssetExportSession?
-    private var readyProject: EditorProject?
+    private var readyRevision: Int?
+    private var itemObservation: NSKeyValueObservation?
     private var revision = 0
     private var undoStack: [EditorProject] = []
     private var redoStack: [EditorProject] = []
 
-    var clip: EditorClip? { project.clips.first { $0.id == selected } }
-    var locked: Bool { loading || exporting }
-    var canPlay: Bool { !preparing && readyProject == project && project.hasVideo }
-    func select(_ id: UUID?) { selected = id }
+    init(project: EditorProject = EditorProject()) { self.project = project }
 
-    private func commit(_ value: EditorProject) {
-        guard !locked, value != project, value.validated() else { return }
-        undoStack.append(project)
+    var clip: EditorClip? { project.clips.first { $0.id == selected } }
+    func sourceSize(_ clip: EditorClip) -> CGSize? { sourceSizes[clip.id] ?? clip.sourceSize }
+    var canvasSize: CGSize {
+        let source = project.firstVideo.flatMap { sourceSize($0) } ?? CGSize(width:1920,height:1080)
+        return project.size.dimensions(source)
+    }
+    var canvasLabel: String {
+        if project.size == .source && project.firstVideo.flatMap({sourceSize($0)}) == nil { return "Исходное · ожидается видео" }
+        return Self.sizeLabel(canvasSize)
+    }
+    static func sizeLabel(_ size: CGSize) -> String { "\(Int(size.width.rounded())) × \(Int(size.height.rounded()))" }
+    var locked: Bool { loading || exporting }
+    var canPlay: Bool { !loading && !preparing && readyRevision == revision && project.hasVideo }
+    func select(_ id: UUID?) { if selected != id { selected = id } }
+
+    private func remember(_ value: EditorProject) {
+        undoStack.append(value)
         if undoStack.count > 80 { undoStack.removeFirst() }
         redoStack.removeAll()
         undoCount = undoStack.count; redoCount = 0
+    }
+    private func commit(_ value: EditorProject) {
+        guard !locked, value != project, value.validated() else { return }
+        remember(project)
         project = value
         refreshSelection()
         rebuild()
@@ -76,31 +105,82 @@ final class EditorModel: ObservableObject {
 
     func importMedia(_ urls: [URL], kind: EditorKind? = nil, lane: Int? = nil, at: Double? = nil) {
         guard !locked, !urls.isEmpty else { return }
-        loading = true; message = ""
+        let files = Array(urls.filter(\.isFileURL).prefix(max(0, 2000-project.clips.count)))
+        guard !files.isEmpty else { return }
+        let before = project
+        var placeholders: [EditorPendingImport] = []
+        for url in files {
+            let inferredKind: EditorKind = kind ?? (UTType(filenameExtension:url.pathExtension)?.conforms(to:.audio) == true ? .audio : .video)
+            let targetLane = max(0,min(lane ?? 0,project.lanes(inferredKind)-1))
+            let initial = min(86400,max(0,at ?? (project.clips.filter { $0.kind == inferredKind && $0.lane == targetLane }.map(\.finish).max() ?? 0)))
+            let count = placeholders.filter { $0.kind == inferredKind && $0.lane == targetLane }.count
+            placeholders.append(EditorPendingImport(url:url,kind:inferredKind,lane:targetLane,offset:min(86400,initial+Double(count)*2)))
+        }
+        pending = placeholders
+        loading = true; message = ""; pause()
         Task {
-            var next = project
-            var latest: UUID?
             var errors: [String] = []
-            for url in urls where url.isFileURL {
+            for (index, url) in files.enumerated() {
                 do {
                     var clip = try await EditorEngine.clip(url, kind: kind)
-                    let target = max(0, min(lane ?? 0, next.lanes(clip.kind) - 1))
+                    let target = max(0, min(lane ?? 0, project.lanes(clip.kind) - 1))
                     clip.lane = target
-                    let laneEnd = next.clips.filter { $0.kind == clip.kind && $0.lane == target }.map(\.finish).max() ?? 0
-                    clip.offset = at ?? laneEnd
-                    if !next.isValid(clip) { clip.offset = max(clip.offset, laneEnd) }
-                    guard next.isValid(clip), next.clips.count < 2000 else { throw EditorEngine.fail("Не удалось разместить клип.") }
-                    next.clips.append(clip); latest = clip.id
+                    clip.offset = project.availableOffset(for: clip, requested: at ?? (project.clips.filter { $0.kind == clip.kind && $0.lane == target }.map(\.finish).max() ?? 0))
+                    guard project.isValid(clip), project.clips.count < 2000 else { throw EditorEngine.fail("Не удалось разместить клип.") }
+                    var next = project
+                    if clip.kind == .video, let sound = try await EditorEngine.detachedAudio(for:clip) {
+                        if next.clips.count < 1999, let separated = Self.placeAudio(sound,in:&next,preferred:clip.lane) {
+                            clip.audioDetached = true; next.clips.append(separated)
+                        }
+                    }
+                    next.clips.append(clip)
+                    project = next
+                    selected = clip.id
                 } catch { errors.append(url.lastPathComponent + ": " + error.localizedDescription) }
+                if !pending.isEmpty { pending.removeFirst() }
+                message = index + 1 < files.count ? "Импорт: \(index+1) / \(files.count)" : errors.joined(separator: "\n")
             }
-            loading = false
-            commit(next)
-            if let latest = latest { selected = latest }
-            message = errors.joined(separator: "\n")
+            pending = []; loading = false
+            if before != project { remember(before); rebuild() }
+        }
+    }
+    // Preserve sync on import. Overlapping audio belongs on another lane,
+    // never at a different timestamp. Keep embedded audio when all lanes are full.
+    private static func placeAudio(_ sound: EditorClip,in project: inout EditorProject,preferred: Int) -> EditorClip? {
+        var result = sound
+        let first = min(max(0,preferred),project.audioLanes-1)
+        let lanes = [first] + Array(0..<project.audioLanes).filter { $0 != first }
+        for lane in lanes {
+            result.lane = lane
+            if !project.muted(.audio,lane) && project.isValid(result) { return result }
+        }
+        if project.audioLanes < 24 {
+            result.lane = project.audioLanes; project.audioLanes += 1
+            if project.isValid(result) { return result }
+            project.audioLanes -= 1
+        }
+        return nil
+    }
+    func detachSelectedAudio() {
+        guard !locked, let original = clip, original.kind == .video, original.audioDetached != true else { return }
+        loading = true; pause()
+        Task {
+            defer { loading = false }
+            do {
+                guard let audio = try await EditorEngine.detachedAudio(for:original) else { throw EditorEngine.fail("В клипе нет звука.") }
+                var next = project
+                guard next.clips.count < 2000, let index = next.clips.firstIndex(where: { $0.id == original.id }),
+                      let separated = Self.placeAudio(audio,in:&next,preferred:original.lane) else { throw EditorEngine.fail("Нет свободной аудиодорожки.") }
+                next.clips[index].audioDetached = true
+                next.clips.append(separated)
+                loading = false; commit(next); selected = separated.id; message = ""
+            } catch { message = error.localizedDescription }
         }
     }
     func update(_ clip: EditorClip) {
-        guard !locked, let index = project.clips.firstIndex(where: { $0.id == clip.id }), project.isValid(clip) else { return }
+        guard !locked, let index = project.clips.firstIndex(where: { $0.id == clip.id }) else { return }
+        guard project.isValid(clip) else { message = "Клип пересекается с другим клипом или выходит за границы."; return }
+        message = ""
         var next = project; next.clips[index] = clip; commit(next)
     }
     func changeSelected(_ action: (inout EditorClip) -> Void) {
@@ -140,7 +220,8 @@ final class EditorModel: ObservableObject {
         if project.clips.contains(where: { $0.id == value.id }) { selected = value.id }
     }
     func split() {
-        guard var left = clip ?? project.clips.filter({ $0.kind == .video && $0.offset < position && $0.finish > position }).max(by: { $0.lane < $1.lane }),
+        let underCursor = clip.flatMap { $0.offset < position && $0.finish > position ? $0 : nil }
+        guard var left = underCursor ?? project.clips.filter({ $0.kind == .video && $0.offset < position && $0.finish > position }).max(by: { $0.lane < $1.lane }),
               let index = project.clips.firstIndex(where: { $0.id == left.id }) else { return }
         let point = left.start + position - left.offset
         guard point - left.start >= 0.05, left.end - point >= 0.05 else { return }
@@ -158,7 +239,7 @@ final class EditorModel: ObservableObject {
         }
         commit(next)
     }
-    func clear() { commit(EditorProject()); selected = nil; position = 0; message = "" }
+    func clear() { guard !locked else { return }; commit(EditorProject()); selected = nil; position = 0; message = "" }
     func fitTimeline(width: Double) {
         zoom = min(180, max(2, (width - 140) / max(10, project.duration + 1)))
     }
@@ -206,8 +287,10 @@ final class EditorModel: ObservableObject {
         previewTask?.cancel()
         pause()
         position = min(position, project.duration)
-        readyProject = nil
+        readyRevision = nil
+        itemObservation?.invalidate(); itemObservation = nil
         guard project.hasVideo else {
+            sourceSizes = [:]
             player.replaceCurrentItem(with: nil)
             preparing = false
             return
@@ -220,19 +303,33 @@ final class EditorModel: ObservableObject {
                 let render = try await EditorEngine.build(snapshot, preview: true)
                 try Task.checkCancellation()
                 guard let self = self, self.revision == generation else { return }
-                self.player.replaceCurrentItem(with: render.playerItem())
-                self.readyProject = snapshot
-                self.preparing = false
-                self.seek(self.position)
+                if self.sourceSizes != render.sourceSizes { self.sourceSizes = render.sourceSizes }
+                let item = render.playerItem()
+                self.player.replaceCurrentItem(with:item)
+                self.itemObservation = item.observe(\.status,options:[.initial,.new]) { [weak self] _,_ in
+                    DispatchQueue.main.async {
+                        guard let self = self,self.revision == generation,let current = self.player.currentItem else { return }
+                        switch current.status {
+                        case .readyToPlay:
+                            self.readyRevision = generation
+                            self.preparing = false
+                            self.seek(self.position)
+                        case .failed:
+                            self.readyRevision = nil; self.preparing = false
+                            self.message = current.error?.localizedDescription ?? "Не удалось подготовить видео."
+                        default: break
+                        }
+                    }
+                }
             } catch {
                 guard !Task.isCancelled, let self = self, self.revision == generation else { return }
                 self.preparing = false; self.player.replaceCurrentItem(with: nil); self.message = error.localizedDescription
             }
         }
     }
-    func pause() { player.pause(); playing = false }
+    func pause() { player.pause(); if playing { playing = false } }
     func togglePlayback() {
-        guard canPlay else { return }
+        guard !exporting, canPlay else { return }
         if playing { pause() }
         else {
             if position >= project.duration - 0.05 { seek(0) }
@@ -240,17 +337,30 @@ final class EditorModel: ObservableObject {
         }
     }
     func seek(_ value: Double, precise: Bool = true) {
-        position = max(0, min(value, project.duration))
+        guard value.isFinite else { return }
+        let target = max(0, min(value, project.duration))
+        if position != target { position = target }
         guard canPlay else { return }
-        player.currentItem?.cancelPendingSeeks()
-        let tolerance = precise ? CMTime.zero : EditorEngine.time(0.08)
-        player.seek(to: EditorEngine.time(position), toleranceBefore: tolerance, toleranceAfter: tolerance)
+        let now = ProcessInfo.processInfo.systemUptime
+        // Every mouse event updates the UI, but decode requests are limited.
+        guard precise || now - lastScrub >= 1.0/30 else { return }
+        lastScrub = now
+        let tolerance = precise ? CMTime.zero : EditorEngine.time(0.04)
+        let actual = min(target, max(0, project.duration - 1.0/Double(project.fps)))
+        player.seek(to: EditorEngine.time(actual), toleranceBefore: tolerance, toleranceAfter: tolerance)
     }
     func tick() {
         guard playing else { return }
         let t = CMTimeGetSeconds(player.currentTime())
-        if t.isFinite { position = min(project.duration, max(0, t)) }
-        if position >= project.duration - 0.03 { pause() }
+        if t.isFinite {
+            let next = min(project.duration, max(0, t))
+            if next != position { position = next }
+        }
+        if let item = player.currentItem, item.status == .failed {
+            message = item.error?.localizedDescription ?? "Не удалось воспроизвести видео."; pause()
+        } else if position >= project.duration - 0.015 || (player.rate == 0 && player.timeControlStatus == .paused && position >= project.duration - 1.0/Double(project.fps)) {
+            position = project.duration; pause()
+        }
     }
 
     func chooseExport(window: NSWindow?) {
