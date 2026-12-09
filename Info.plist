@@ -13,6 +13,7 @@
 <key>CFBundleIconFile</key><string>AppIcon.icns</string>
 <key>LSMinimumSystemVersion</key><string>13.0</string>
 <key>NSHighResolutionCapable</key><true/>
+<key>NSScreenCaptureUsageDescription</key><string>Vihvater записывает выбранный экран или холст по вашему запросу.</string>
 <key>NSMicrophoneUsageDescription</key><string>Vihvater использует микрофон для записи голоса и проверки уровня по вашему запросу.</string>
 <key>NSPrincipalClass</key><string>NSApplication</string>
 </dict></plist>

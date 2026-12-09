@@ -22,6 +22,7 @@ final class App: NSObject, NSApplicationDelegate, NSWindowDelegate, NSPopoverDel
     private var micGeneration = 0
     private var previewRequested = false
     private var rawPeak: Double = 0
+    private var screenPermissionPending = false
     let mode = NSPopUpButton(), monitor = NSPopUpButton(), microphone = NSPopUpButton()
     let resolution = NSPopUpButton(), fps = NSPopUpButton(), bitrate = NSPopUpButton()
     private let compression = NSPopUpButton()
@@ -1113,7 +1114,7 @@ final class App: NSObject, NSApplicationDelegate, NSWindowDelegate, NSPopoverDel
         let config = ToolbarActionButton(title:"Настройки",target:self,action:#selector(showSettings))
         config.toolTip = "Настройки записи"
         settingsButton = config
-        let record = ToolbarActionButton(title:recording ? "Стоп" : "Запись",target:self,action:#selector(toggleRecord))
+        let record = ToolbarActionButton(title:recording ? "Стоп" : (screenPermissionPending ? "Доступ" : "Запись"),target:self,action:#selector(toggleRecord))
         record.isRecordingAction = true
         record.toolTip = "Начать или остановить запись (⌘R)"
         let rightWidth: CGFloat = 126
@@ -1479,6 +1480,8 @@ final class App: NSObject, NSApplicationDelegate, NSWindowDelegate, NSPopoverDel
         }
         closeSettings()
         finishResize()
+        // Request permission from the explicit Record action, before selecting a file.
+        guard requestScreenRecordingAccess() else { return }
         guard let screen = selectedScreen else { return }
         if canvas == nil && mode.indexOfSelectedItem == 1 {
             selectRegion(on: screen) { [weak self] ok in if ok { self?.chooseFileAndStart() } }
@@ -1488,6 +1491,38 @@ final class App: NSObject, NSApplicationDelegate, NSWindowDelegate, NSPopoverDel
             syncCanvasControls()
             chooseFileAndStart()
         }
+    }
+    private func requestScreenRecordingAccess() -> Bool {
+        if CGPreflightScreenCaptureAccess() {
+            screenPermissionPending = false
+            recordButton?.title = "Запись"
+            recordButton?.toolTip = "Начать или остановить запись (⌘R)"
+            stopItem.title = "Начать запись"
+            return true
+        }
+        let previouslyRequested = screenPermissionPending
+        let snapshot = lowerDrawingWindows()
+        NSApp.activate(ignoringOtherApps:true)
+        // The native macOS permission dialog is never replaced by an NSAlert.
+        let allowed = CGRequestScreenCaptureAccess()
+        restoreDrawingWindows(snapshot)
+        if allowed {
+            screenPermissionPending = false
+            recordButton?.title = "Запись"
+            recordButton?.toolTip = "Начать или остановить запись (⌘R)"
+            stopItem.title = "Начать запись"
+            return true
+        }
+        screenPermissionPending = true
+        recordButton?.title = "Доступ"
+        recordButton?.toolTip = "Разрешение записи экрана в системных настройках macOS"
+        stopItem.title = "Разрешение записи экрана…"
+        // macOS may not show the native alert again after a refusal. On a
+        // subsequent explicit click, offer the real system preference pane.
+        if previouslyRequested, let url = URL(string:"x-apple.systempreferences:com.apple.preference.security?Privacy_ScreenCapture") {
+            NSWorkspace.shared.open(url)
+        }
+        return false
     }
     // Canvas/toolbar use elevated window levels. A regular AppKit save
     // panel or permission/error dialog can otherwise appear behind them,
@@ -1593,6 +1628,7 @@ final class App: NSObject, NSApplicationDelegate, NSWindowDelegate, NSPopoverDel
     }
     func startRecording(url: URL) async {
         guard !busy, !recording, let screen = selectedScreen, let canvas = canvas else { return }
+        guard requestScreenRecordingAccess() else { return }
         editorWindow?.model.pause(); editorWindow?.window?.orderOut(nil)
         syncEditorWindowLevels(editorVisible:false)
         setBusy(true)
@@ -1606,14 +1642,6 @@ final class App: NSObject, NSApplicationDelegate, NSWindowDelegate, NSPopoverDel
             setBusy(false)
         }
         do {
-            if !CGPreflightScreenCaptureAccess() {
-                let snapshot = lowerDrawingWindows()
-                NSApp.activate(ignoringOtherApps:true)
-                let allowed = CGRequestScreenCaptureAccess()
-                restoreDrawingWindows(snapshot)
-                // macOS owns the permission prompt. Do not show a second modal alert.
-                guard allowed else { return }
-            }
             if selectedMic != nil, AVCaptureDevice.authorizationStatus(for:.audio) != .authorized {
                 let snapshot = lowerDrawingWindows()
                 NSApp.activate(ignoringOtherApps:true)
