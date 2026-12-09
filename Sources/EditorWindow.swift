@@ -1,23 +1,33 @@
 import AppKit
 @preconcurrency import AVFoundation
-import AVKit
+import QuartzCore
 import SwiftUI
 import Combine
 
+@MainActor
+private final class EditorVideoSurface: NSView {
+    let videoLayer = AVPlayerLayer()
+    override init(frame:NSRect) {
+        super.init(frame:frame)
+        wantsLayer = true
+        let backing = CALayer(); backing.backgroundColor = NSColor.black.cgColor
+        layer = backing
+        videoLayer.videoGravity = .resizeAspect
+        backing.addSublayer(videoLayer)
+    }
+    required init?(coder:NSCoder) { fatalError("Programmatic view") }
+    override func layout() { super.layout(); CATransaction.begin(); CATransaction.setDisableActions(true); videoLayer.frame = bounds; CATransaction.commit() }
+}
+@MainActor
 private struct EditorPlayerView: NSViewRepresentable {
     let player: AVPlayer
-    func makeNSView(context: Context) -> AVPlayerView {
-        let view = AVPlayerView()
-        view.controlsStyle = .none
-        view.videoGravity = .resizeAspect
-        view.player = player
-        return view
+    func makeNSView(context: Context) -> EditorVideoSurface {
+        let view = EditorVideoSurface(frame:.zero); view.videoLayer.player = player; return view
     }
-    func updateNSView(_ view: AVPlayerView, context: Context) {
-        if view.player !== player { view.player = player }
+    func updateNSView(_ view:EditorVideoSurface,context:Context) {
+        if view.videoLayer.player !== player { view.videoLayer.player = player }
     }
 }
-
 private struct EditorFrameDiagram: View {
     let canvas: CGSize
     let frame: CGRect
@@ -104,12 +114,18 @@ private struct EditorScreen: View {
                         ForEach([24,25,30,60],id:\.self) { Text("\($0) fps").tag($0) }
                     }.labelsHidden().frame(width:100)
                 }.font(.caption)
-                Picker("Кодек",selection:$model.preset) {
-                    ForEach(EditorPreset.allCases) { Text($0.rawValue).tag($0) }
-                }.labelsHidden()
+                Picker("Кодек",selection:$model.codec) {
+                    ForEach(VideoCodec.allCases,id:\.self) { Text($0.title).tag($0) }
+                }
                 Picker("Контейнер",selection:$model.mov) {
                     Text("MP4").tag(false); Text("MOV").tag(true)
-                }.pickerStyle(.segmented).labelsHidden()
+                }.pickerStyle(.segmented).disabled(model.codec.requiresMOV)
+                Picker("Битрейт",selection:$model.bitrateIndex) {
+                    ForEach(VideoBitrate.titles.indices,id:\.self) { Text(VideoBitrate.titles[$0]).tag($0) }
+                }.disabled(!model.codec.supportsRateControl)
+                Picker("Сжатие",selection:$model.compression) {
+                    ForEach(VideoCompression.allCases,id:\.self) { Text($0.title).tag($0) }
+                }.disabled(!model.codec.supportsRateControl)
                 Divider()
                 if let clip = model.clip { clipInspector(clip) }
                 else {
@@ -134,16 +150,26 @@ private struct EditorScreen: View {
             if clip.kind == .video && clip.audioDetached == true {
                 Label("Звук на отдельной дорожке",systemImage:"waveform").font(.caption).foregroundStyle(.secondary)
             } else {
-            control("Громкость", "\(Int(clip.volume*100))%", 0...2,
-                    Binding(get: { model.clip?.volume ?? clip.volume }, set: { v in model.changeSelected { $0.volume = v } }))
-            if clip.volume > 1 {
-                Text("Усиление +\(Int(20*log10(clip.volume))) дБ · возможна перегрузка").font(.caption2).foregroundStyle(.orange)
+            VStack(alignment:.leading,spacing:6) {
+                HStack { Text("Усиление"); Spacer(); Text(EditorGain.label(clip.volume)).monospacedDigit() }.font(.system(size:12))
+                Slider(value:Binding(get:{EditorGain.db(model.clip?.volume ?? clip.volume)},set:{model.setGainDB($0)}),
+                       in:EditorGain.minimum...EditorGain.maximum,onEditingChanged:{model.gainEditing($0)})
+                    .controlSize(.small)
+                HStack {
+                    Button("−∞") { model.setGainDB(EditorGain.minimum) }
+                    Button("0 дБ") { model.setGainDB(0) }
+                    Button("+6 дБ") { model.setGainDB(EditorGain.maximum) }
+                }.controlSize(.small)
+                if let peak = model.estimatedPeak(clip) {
+                    let level = peak > 0 ? 20*log10(peak) : -60
+                    HStack { Text("Пик клипа (оценка)"); Spacer(); Text(String(format:"%.1f dBFS",level)).monospacedDigit() }.font(.caption2)
+                    ProgressView(value:min(1,max(0,(level+60)/60))).tint(peak >= 1 ? .red : .green)
+                    if peak >= 1 { Label("Риск клиппинга: пик ≥ 0 dBFS",systemImage:"exclamationmark.triangle.fill").font(.caption2).foregroundStyle(.orange) }
+                } else if clip.volume > 1 {
+                    Label("Возможна перегрузка звука",systemImage:"exclamationmark.triangle").font(.caption2).foregroundStyle(.orange)
+                }
+                if clip.volume > 1 { Text("Сумма дорожек также может перегружаться.").font(.caption2).foregroundStyle(.secondary) }
             }
-            HStack {
-                Button("100%") { model.changeSelected { $0.volume = 1 } }
-                Button("200%") { model.changeSelected { $0.volume = 2 } }
-                Button { model.changeSelected { $0.volume = 0 } } label: { Image(systemName:"speaker.slash") }
-            }.controlSize(.small)
             if clip.kind == .video {
                 Button { model.detachSelectedAudio() } label: { Label("Отделить аудио",systemImage:"waveform.path") }.controlSize(.small)
             }
@@ -261,7 +287,8 @@ private struct EditorScreen: View {
             Toggle(isOn:$model.snap) { Image(systemName:"magnet") }.toggleStyle(.button).help("Привязка клипов к границам и курсору")
             Spacer()
             Image(systemName:"minus.magnifyingglass").foregroundStyle(.secondary)
-            Slider(value:$model.zoom,in:2...180).frame(width:110)
+            Slider(value:Binding(get:{log10(model.zoom)},set:{model.zoom = pow(10,$0)}),in:log10(0.005)...log10(360)).frame(width:110)
+            Text(String(format:model.zoom < 1 ? "%.2f px/s" : "%.0f px/s",model.zoom)).font(.caption2).monospacedDigit().foregroundStyle(.secondary)
             Image(systemName:"plus.magnifyingglass").foregroundStyle(.secondary)
             tool("Показать весь монтаж","arrow.left.and.right") { model.fitTimeline(width:Double(window()?.contentView?.bounds.width ?? 1000)-44) }
         }.controlSize(.small)

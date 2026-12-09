@@ -28,7 +28,7 @@ final class App: NSObject, NSApplicationDelegate, NSWindowDelegate, NSPopoverDel
     private var selectedContainer: VideoContainer { VideoContainer(rawValue:container.indexOfSelectedItem) ?? .mp4 }
     private var selectedCodec: VideoCodec { VideoCodec(rawValue:codec.indexOfSelectedItem) ?? .hevc }
     private let resolutionPercentages = [100,75,50,40,20]
-    private let videoBitrates: [Int?] = [800000,2000000,4000000,8000000,nil]
+    private let videoBitrates = VideoBitrate.values
     private var compressionMode: VideoCompression { VideoCompression(rawValue:compression.indexOfSelectedItem) ?? .fast }
     let defaults = UserDefaults.standard
     var screens: [NSScreen] = []
@@ -140,7 +140,7 @@ final class App: NSObject, NSApplicationDelegate, NSWindowDelegate, NSPopoverDel
         mode.addItems(withTitles: ["Холст", "Область экрана", "Весь монитор"])
         resolution.addItems(withTitles: resolutionPercentages.map { $0 == 100 ? "Исходное (100%)" : "\($0)%" })
         fps.addItems(withTitles: ["15","24","30","60"])
-        bitrate.addItems(withTitles: ["0.8 Мбит/с","2 Мбит/с","4 Мбит/с","8 Мбит/с","Автоматический"])
+        bitrate.addItems(withTitles: VideoBitrate.titles)
         compression.addItems(withTitles: VideoCompression.allCases.map { $0.title })
         container.addItems(withTitles:VideoContainer.allCases.map { $0.title })
         codec.addItems(withTitles:VideoCodec.allCases.map { $0.title })
@@ -746,6 +746,7 @@ final class App: NSObject, NSApplicationDelegate, NSWindowDelegate, NSPopoverDel
         toolbar?.orderOut(nil)
         createToolbar(screen: screen)
         if rect != nil { createRegionBorder(frame: frame, screen: screen) }
+        if editorWindow?.window?.isVisible == true { syncEditorWindowLevels(editorVisible:true) }
         return true
     }
     private func createRegionBorder(frame: CGRect, screen: NSScreen) {
@@ -1401,9 +1402,17 @@ final class App: NSObject, NSApplicationDelegate, NSWindowDelegate, NSPopoverDel
     @objc func redo() { ink?.redoStroke() }
     @objc func clear() { ink?.clear() }
 
+    // The editor is a normal window, not a modal session. Lower the canvas
+    // while it is visible; never disable the toolbar or drawing mouse events.
+    private func syncEditorWindowLevels(editorVisible:Bool) {
+        guard dialogDepth == 0 else { return }
+        canvas?.level = editorVisible ? .normal : (isBoard ? NSWindow.Level(rawValue:NSWindow.Level.mainMenu.rawValue+1) : .floating)
+        regionBorder?.level = editorVisible ? .normal : NSWindow.Level(rawValue:NSWindow.Level.floating.rawValue+1)
+    }
     @objc func showEditor() {
         guard !recording, !busy, savePanel == nil, selector == nil else { return }
         if let editor = editorWindow, editor.window?.isVisible == true {
+            syncEditorWindowLevels(editorVisible:true)
             NSApp.activate(ignoringOtherApps: true)
             editor.window?.makeKeyAndOrderFront(nil)
             return
@@ -1413,12 +1422,12 @@ final class App: NSObject, NSApplicationDelegate, NSWindowDelegate, NSPopoverDel
         finishResize()
         let editor = editorWindow ?? EditorWindow()
         editorWindow = editor
-        let snapshot = lowerDrawingWindows()
+        editor.window?.level = .normal
         editor.didClose = { [weak self] in
-            guard let self = self else { return }
-            self.restoreDrawingWindows(snapshot)
-            self.editorWindow?.didClose = nil
+            self?.syncEditorWindowLevels(editorVisible:false)
+            self?.editorWindow?.didClose = nil
         }
+        syncEditorWindowLevels(editorVisible:true)
         NSApp.activate(ignoringOtherApps: true)
         editor.showWindow(nil)
         editor.window?.makeKeyAndOrderFront(nil)
@@ -1444,6 +1453,10 @@ final class App: NSObject, NSApplicationDelegate, NSWindowDelegate, NSPopoverDel
         }
         guard !busy, dialogDepth == 0, selector == nil else { return }
         if recording { Task { await stopRecording() }; return }
+        if let editor = editorWindow,editor.window?.isVisible == true {
+            guard editor.window?.attachedSheet == nil else { editor.window?.makeKeyAndOrderFront(nil); return }
+            editor.model.pause()
+        }
         closeSettings()
         finishResize()
         guard let screen = selectedScreen else { return }
@@ -1484,6 +1497,7 @@ final class App: NSObject, NSApplicationDelegate, NSWindowDelegate, NSPopoverDel
         }
         dialogDepth = max(0,dialogDepth-1)
         if dialogDepth == 0 {
+            syncEditorWindowLevels(editorVisible:editorWindow?.window?.isVisible == true)
             if isBoard,let canvas = canvas,canvas.isVisible {
                 canvas.makeKeyAndOrderFront(nil)
                 if let ink = ink { canvas.makeFirstResponder(ink) }
@@ -1559,6 +1573,8 @@ final class App: NSObject, NSApplicationDelegate, NSWindowDelegate, NSPopoverDel
     }
     func startRecording(url: URL) async {
         guard !busy, !recording, let screen = selectedScreen, let canvas = canvas else { return }
+        editorWindow?.model.pause(); editorWindow?.window?.orderOut(nil)
+        syncEditorWindowLevels(editorVisible:false)
         setBusy(true)
         recordButton?.title = "Подготовка…"
         stopItem.title = "Подготовка записи…"
@@ -1604,7 +1620,7 @@ final class App: NSObject, NSApplicationDelegate, NSWindowDelegate, NSPopoverDel
                 guard let display = content.displays.first(where: { $0.displayID == displayID(screen) }) else {
                     throw CaptureFailure.message("Монитор отключён.")
                 }
-                let hiddenIDs = [toolbar?.windowNumber ?? -1,regionBorder?.windowNumber ?? -1]
+                let hiddenIDs = [toolbar?.windowNumber ?? -1,regionBorder?.windowNumber ?? -1,editorWindow?.window?.windowNumber ?? -1]
                 filter = SCContentFilter(display: display, excludingWindows: content.windows.filter { hiddenIDs.contains(Int($0.windowID)) })
                 if let rect = region {
                     config.sourceRect = rect

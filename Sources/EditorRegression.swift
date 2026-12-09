@@ -11,6 +11,7 @@ enum EditorRegression {
     private static func near(_ a: Double,_ b: Double) -> Bool { abs(a-b)<0.0001 }
 
     static func run() async throws {
+        try check(near(EditorGain.linear(EditorGain.maximum),2) && near(EditorGain.linear(0),1) && EditorGain.linear(-60) == 0,"decibel conversion")
         let url = URL(fileURLWithPath:"/tmp/vihvater-editor-test.mov")
         let first = EditorClip(url:url,duration:12,kind:.video,offset:2,start:2,end:6)
         let second = EditorClip(url:url,duration:5,kind:.video,offset:8,end:4)
@@ -79,7 +80,15 @@ enum EditorRegression {
         generator.videoComposition = rendered.video
         let image = try await generator.image(at:EditorEngine.time(0.1))
         try check(image.image.width == 720 && image.image.height == 1280,"actual rendered preview frame")
-        print("Editor timeline, model, waveform, geometry and AVFoundation regression tests passed.")
+        var unity = composition; unity.clips[1].volume = 1
+        let live = try await EditorEngine.build(unity,preview:true)
+        try check(live.audio.inputParameters.count == 2,"reserve live boost route at unity")
+        try check(live.routing.mix(composition).inputParameters.count == 2,"live gain updates existing routing")
+        let exported = folder.appendingPathComponent("export.mp4")
+        try await EditorExporter.write(composition,to:exported,container:.mp4,codec:.h264,compression:.balanced,bitrate:800000)
+        let exportedClip = try await EditorEngine.clip(exported)
+        try check(exportedClip.sourceWidth == 1080 && exportedClip.sourceHeight == 1920,"export dimensions")
+        print("Editor timeline, model, waveform, geometry, export and AVFoundation regression tests passed.")
     }
 
     private static func makeTone(_ url: URL) throws {

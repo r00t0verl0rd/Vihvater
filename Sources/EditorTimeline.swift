@@ -73,7 +73,7 @@ final class EditorTimeline: NSView {
     private func rect(_ clip: EditorClip) -> CGRect {
         let index = lanes.firstIndex { $0.kind == clip.kind && $0.index == clip.lane } ?? 0
         return CGRect(x: header + CGFloat(clip.offset)*pps, y: ruler + CGFloat(index)*row + 5,
-                      width: max(2, CGFloat(clip.length)*pps), height: row - 10)
+                      width: max(0.5, CGFloat(clip.length)*pps), height: row - 10)
     }
     private func x(_ t: Double) -> CGFloat { header + CGFloat(t)*pps }
     private func time(_ x: CGFloat) -> Double { max(0, Double((x-header)/pps)) }
@@ -129,7 +129,7 @@ final class EditorTimeline: NSView {
                 guard let self = self else { return }
                 self.waveformWorkers -= 1
                 self.waveformRequested.remove(url)
-                if let result = result { self.waveforms[url] = result }
+                if let result = result { self.waveforms[url] = result; self.model.cacheWaveform(result,for:url) }
                 else { self.waveformFailed.insert(url) }
                 self.setNeedsDisplay(self.visibleRect)
                 self.pumpWaveforms()
@@ -166,7 +166,7 @@ final class EditorTimeline: NSView {
         let left = visible.minX
         let top = visible.minY
         let all = lanes
-        let interval = [0.25, 0.5, 1, 2, 5, 10, 15, 30, 60, 120, 300].first { $0 * Double(pps) >= 70 } ?? 600
+        let interval = [0.25,0.5,1,2,5,10,15,30,60,120,300,600,1800,3600,7200,14400,28800].first { $0 * Double(pps) >= 70 } ?? 57600
         var tick = max(0, floor(time(max(header, visible.minX)) / interval) * interval)
         while x(tick) <= visible.maxX + 1 {
             let tx = x(tick)
@@ -200,7 +200,7 @@ final class EditorTimeline: NSView {
                 }
             }
             let pad: CGFloat = clip.kind == .video && thumbs[clip.url] != nil && r.width > 85 ? 70 : 9
-            let title = clip.kind == .audio ? "\(clip.name) · \(Int(clip.volume*100))%" : clip.name
+            let title = clip.kind == .audio ? "\(clip.name) · \(EditorGain.label(clip.volume))" : clip.name
             text(title, CGRect(x: r.minX+pad, y: r.minY+7, width: r.width-pad-9, height: 16), size: 11, color: .white, bold: true)
             if clip.kind == .audio {
                 drawWaveform(clip,in:r,visible:visible)
@@ -393,6 +393,7 @@ final class EditorTimeline: NSView {
 final class EditorTimelineScroll: NSScrollView {
     let timeline: EditorTimeline
     private var lastZoom: Double
+    private var lastFit = 0
     private var observation: AnyCancellable?
     private var refreshQueued = false
     private(set) var lastPosition = -1.0
@@ -421,15 +422,16 @@ final class EditorTimelineScroll: NSScrollView {
             self.refreshQueued = false; self.updateTimeline()
         }
     }
-    override func layout() { super.layout(); timeline.refresh(viewport:contentSize) }
+    override func layout() { super.layout(); updateTimeline() }
     func updateTimeline() {
         let zoom = timeline.model.zoom
         let oldX = contentView.bounds.origin.x
+        let anchor = max(0,(Double(oldX)+max(0,Double(contentSize.width)-142)/2)/max(0.005,lastZoom))
         timeline.refresh(viewport:contentSize)
-        if lastZoom != zoom {
-            let previousZoom = lastZoom
-            lastZoom = zoom
-            let x = min(max(0, oldX * zoom / max(0.001, previousZoom)),max(0,timeline.bounds.width-contentSize.width))
+        if lastFit != timeline.model.fitRevision || lastZoom != zoom {
+            let fit = lastFit != timeline.model.fitRevision
+            lastFit = timeline.model.fitRevision; lastZoom = zoom
+            let x = fit ? 0 : min(max(0,CGFloat(anchor*zoom)-(contentSize.width-142)/2),max(0,timeline.bounds.width-contentSize.width))
             contentView.scroll(to:CGPoint(x:x,y:contentView.bounds.origin.y)); reflectScrolledClipView(contentView)
         }
         let position = timeline.model.position

@@ -11,13 +11,13 @@ enum CaptureFailure: LocalizedError {
     var errorDescription: String? { if case let .message(s) = self { return s }; return nil }
 }
 
-enum VideoContainer: Int, CaseIterable {
+enum VideoContainer: Int, CaseIterable, Sendable {
     case mp4, mov
     var title: String { self == .mp4 ? "MP4" : "MOV" }
     var fileExtension: String { self == .mp4 ? "mp4" : "mov" }
     var fileType: AVFileType { self == .mp4 ? .mp4 : .mov }
 }
-enum VideoCodec: Int, CaseIterable {
+enum VideoCodec: Int, CaseIterable, Sendable {
     case hevc, h264, proRes, uncompressed
     var title: String {
         switch self {
@@ -32,6 +32,27 @@ enum VideoCodec: Int, CaseIterable {
     var pixelFormat: OSType {
         supportsRateControl ? kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange : kCVPixelFormatType_32BGRA
     }
+    func writerSettings(width:Int,height:Int,fps:Int,bitrate:Int?,compression:VideoCompression) -> [String:Any] {
+        guard let avCodec = avCodec else { return [:] }
+            var settings: [String:Any] = [
+                AVVideoCodecKey:avCodec,
+                AVVideoWidthKey:width,
+                AVVideoHeightKey:height,
+                AVVideoEncoderSpecificationKey:[
+                    kVTVideoEncoderSpecification_EnableHardwareAcceleratedVideoEncoder as String:true
+                ]
+            ]
+            if supportsRateControl {
+                var properties: [String:Any] = [
+                    AVVideoExpectedSourceFrameRateKey:fps,
+                    AVVideoMaxKeyFrameIntervalKey:fps*compression.keyFrameSeconds,
+                    AVVideoAllowFrameReorderingKey:compression.allowFrameReordering
+                ]
+                if let bitrate = bitrate { properties[AVVideoAverageBitRateKey] = bitrate }
+                settings[AVVideoCompressionPropertiesKey] = properties
+            }
+        return settings
+    }
     var avCodec: AVVideoCodecType? {
         switch self {
         case .hevc: return .hevc
@@ -42,8 +63,13 @@ enum VideoCodec: Int, CaseIterable {
     }
 }
 
+enum VideoBitrate {
+    static let values: [Int?] = [800000,2000000,4000000,8000000,nil]
+    static let titles = ["0.8 Мбит/с","2 Мбит/с","4 Мбит/с","8 Мбит/с","Автоматический"]
+}
+
 // Interframe coding efficiency controls, separate from the average bitrate.
-enum VideoCompression: Int, CaseIterable {
+enum VideoCompression: Int, CaseIterable, Sendable {
     case fast, balanced, strong
     var title: String {
         switch self {
@@ -100,24 +126,8 @@ final class Recorder: NSObject, SCStreamOutput, SCStreamDelegate, AVCaptureAudio
         // The resulting file remains playable after successful finalization.
         w.shouldOptimizeForNetworkUse = false
         let v: AVAssetWriterInput
-        if let avCodec = codec.avCodec {
-            var settings: [String:Any] = [
-                AVVideoCodecKey:avCodec,
-                AVVideoWidthKey:configuration.width,
-                AVVideoHeightKey:configuration.height,
-                AVVideoEncoderSpecificationKey:[
-                    kVTVideoEncoderSpecification_EnableHardwareAcceleratedVideoEncoder as String:true
-                ]
-            ]
-            if codec.supportsRateControl {
-                var properties: [String:Any] = [
-                    AVVideoExpectedSourceFrameRateKey:fps,
-                    AVVideoMaxKeyFrameIntervalKey:fps*compression.keyFrameSeconds,
-                    AVVideoAllowFrameReorderingKey:compression.allowFrameReordering
-                ]
-                if let bitrate = bitrate { properties[AVVideoAverageBitRateKey] = bitrate }
-                settings[AVVideoCompressionPropertiesKey] = properties
-            }
+        if codec.avCodec != nil {
+            let settings = codec.writerSettings(width:configuration.width,height:configuration.height,fps:fps,bitrate:bitrate,compression:compression)
             guard w.canApply(outputSettings:settings,forMediaType:.video) else {
                 throw CaptureFailure.message("Кодек \(codec.title) недоступен для выбранных параметров.")
             }

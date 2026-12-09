@@ -15,13 +15,19 @@ struct EditorPendingImport: Identifiable {
 final class EditorModel: ObservableObject {
     @Published private(set) var project = EditorProject()
     @Published var selected: UUID?
-    @Published var preset: EditorPreset = .hevc
-    @Published var mov = false
+    @Published var codec: VideoCodec = VideoCodec(rawValue:UserDefaults.standard.integer(forKey:"videoCodec")) ?? .hevc {
+        didSet { if codec.requiresMOV { mov = true } }
+    }
+    @Published var mov = UserDefaults.standard.integer(forKey:"videoContainer") == VideoContainer.mov.rawValue
+    @Published var compression: VideoCompression = VideoCompression(rawValue:UserDefaults.standard.integer(forKey:"compressionMode")) ?? .fast
+    @Published var bitrateIndex = UserDefaults.standard.object(forKey:"bitrate") == nil ? 1 : min(4,max(0,UserDefaults.standard.integer(forKey:"bitrate")))
     @Published var showReset = false
     @Published var snap = true
     @Published var showGuides = true
     @Published private(set) var sourceSizes: [UUID: CGSize] = [:]
     @Published var zoom: Double = 60
+    @Published private(set) var fitRevision = 0
+    @Published private(set) var waveforms: [URL: EditorWaveform] = [:]
     @Published private(set) var loading = false
     @Published private(set) var pending: [EditorPendingImport] = []
     @Published private(set) var preparing = false
@@ -36,14 +42,15 @@ final class EditorModel: ObservableObject {
     private var lastScrub = -Double.infinity
     private var previewTask: Task<Void, Never>?
     private var exportTask: Task<Void, Never>?
-    private var session: AVAssetExportSession?
     private var readyRevision: Int?
+    private var audioRouting: EditorAudioRouting?
+    private var gainStart: EditorProject?
     private var itemObservation: NSKeyValueObservation?
     private var revision = 0
     private var undoStack: [EditorProject] = []
     private var redoStack: [EditorProject] = []
 
-    init(project: EditorProject = EditorProject()) { self.project = project }
+    init(project: EditorProject = EditorProject()) { self.project = project; if codec.requiresMOV { mov = true } }
 
     var clip: EditorClip? { project.clips.first { $0.id == selected } }
     func sourceSize(_ clip: EditorClip) -> CGSize? { sourceSizes[clip.id] ?? clip.sourceSize }
@@ -58,7 +65,7 @@ final class EditorModel: ObservableObject {
     static func sizeLabel(_ size: CGSize) -> String { "\(Int(size.width.rounded())) × \(Int(size.height.rounded()))" }
     var locked: Bool { loading || exporting }
     var canPlay: Bool { !loading && !preparing && readyRevision == revision && project.hasVideo }
-    func select(_ id: UUID?) { if selected != id { selected = id } }
+    func select(_ id: UUID?) { if selected != id { gainEditing(false); selected = id } }
 
     private func remember(_ value: EditorProject) {
         undoStack.append(value)
@@ -66,27 +73,61 @@ final class EditorModel: ObservableObject {
         redoStack.removeAll()
         undoCount = undoStack.count; redoCount = 0
     }
+    func cacheWaveform(_ waveform: EditorWaveform,for url:URL) { if waveforms[url] == nil { waveforms[url] = waveform } }
+    func estimatedPeak(_ clip:EditorClip) -> Double? { waveforms[clip.url].map { Double($0.peak(from:clip.start,to:clip.end))*clip.volume } }
+    func gainEditing(_ active:Bool) {
+        if locked { gainStart = nil; return }
+        if active { if gainStart == nil { gainStart = project } }
+        else { if let before = gainStart,before != project { remember(before) }; gainStart = nil }
+    }
+    func setGainDB(_ db:Double) {
+        guard !locked,db.isFinite,let id = selected,let index = project.clips.firstIndex(where:{$0.id == id}) else { return }
+        let value = EditorGain.linear(db)
+        guard value != project.clips[index].volume else { return }
+        if gainStart == nil { remember(project) }
+        project.clips[index].volume = value
+        applyLiveMix()
+    }
+    private func applyLiveMix() {
+        guard let route = audioRouting,readyRevision == revision,let item = player.currentItem else { return }
+        item.audioMix = route.mix(project)
+    }
+    private func refreshAfterChange(_ old:EditorProject) {
+        var normalized = old
+        normalized.mutedAudio = project.mutedAudio; normalized.mutedVideo = project.mutedVideo
+        if normalized.clips.count == project.clips.count {
+            for i in normalized.clips.indices { normalized.clips[i].volume = project.clips[i].volume }
+            if normalized == project { applyLiveMix(); return }
+        }
+        rebuild()
+    }
     private func commit(_ value: EditorProject) {
         guard !locked, value != project, value.validated() else { return }
-        remember(project)
+        gainEditing(false)
+        let old = project
+        remember(old)
         project = value
         refreshSelection()
-        rebuild()
+        refreshAfterChange(old)
     }
     private func refreshSelection() {
         if let selected = selected, !project.clips.contains(where: { $0.id == selected }) { self.selected = nil }
     }
     func undo() {
+        gainEditing(false)
         guard !locked, let previous = undoStack.popLast() else { return }
-        redoStack.append(project); project = previous
+        let old = project
+        redoStack.append(old); project = previous
         undoCount = undoStack.count; redoCount = redoStack.count
-        refreshSelection(); rebuild()
+        refreshSelection(); refreshAfterChange(old)
     }
     func redo() {
+        gainEditing(false)
         guard !locked, let next = redoStack.popLast() else { return }
-        undoStack.append(project); project = next
+        let old = project
+        undoStack.append(old); project = next
         undoCount = undoStack.count; redoCount = redoStack.count
-        refreshSelection(); rebuild()
+        refreshSelection(); refreshAfterChange(old)
     }
     func chooseMedia(window: NSWindow?, kind: EditorKind? = nil) {
         guard !locked, let window = window else { return }
@@ -241,7 +282,8 @@ final class EditorModel: ObservableObject {
     }
     func clear() { guard !locked else { return }; commit(EditorProject()); selected = nil; position = 0; message = "" }
     func fitTimeline(width: Double) {
-        zoom = min(180, max(2, (width - 140) / max(10, project.duration + 1)))
+        zoom = min(360,max(0.005,(width-156)/max(1,project.duration*1.03)))
+        fitRevision += 1
     }
     func saveProject(window: NSWindow?) {
         guard !locked, let window = window else { return }
@@ -288,6 +330,7 @@ final class EditorModel: ObservableObject {
         pause()
         position = min(position, project.duration)
         readyRevision = nil
+        audioRouting = nil
         itemObservation?.invalidate(); itemObservation = nil
         guard project.hasVideo else {
             sourceSizes = [:]
@@ -305,6 +348,8 @@ final class EditorModel: ObservableObject {
                 guard let self = self, self.revision == generation else { return }
                 if self.sourceSizes != render.sourceSizes { self.sourceSizes = render.sourceSizes }
                 let item = render.playerItem()
+                self.audioRouting = render.routing
+                item.audioMix = render.routing.mix(self.project)
                 self.player.replaceCurrentItem(with:item)
                 self.itemObservation = item.observe(\.status,options:[.initial,.new]) { [weak self] _,_ in
                     DispatchQueue.main.async {
@@ -313,6 +358,7 @@ final class EditorModel: ObservableObject {
                         case .readyToPlay:
                             self.readyRevision = generation
                             self.preparing = false
+                            self.applyLiveMix()
                             self.seek(self.position)
                         case .failed:
                             self.readyRevision = nil; self.preparing = false
@@ -366,7 +412,7 @@ final class EditorModel: ObservableObject {
     func chooseExport(window: NSWindow?) {
         guard !locked, project.hasVideo, let window = window else { return }
         let panel = NSSavePanel()
-        let useMOV = mov
+        let useMOV = mov || codec.requiresMOV
         panel.allowedContentTypes = [useMOV ? .quickTimeMovie : .mpeg4Movie]
         panel.nameFieldStringValue = "Vihvater-edit." + (useMOV ? "mov" : "mp4")
         panel.prompt = "Экспорт"
@@ -385,8 +431,10 @@ final class EditorModel: ObservableObject {
         guard !sourceURLs.contains(where: { $0.standardizedFileURL.resolvingSymlinksInPath() == destination }) else {
             message = "Нельзя перезаписать исходный файл."; return
         }
-        let format: AVFileType = mov ? .mov : .mp4
-        let preset = self.preset
+        let format: VideoContainer = mov ? .mov : .mp4
+        let codec = self.codec
+        let compression = self.compression
+        let bitrate = VideoBitrate.values[min(4,max(0,bitrateIndex))]
         let staging = url.deletingLastPathComponent().appendingPathComponent(".vihvater-" + UUID().uuidString + (mov ? ".mov" : ".mp4"))
         let existed = FileManager.default.fileExists(atPath: url.path)
         pause()
@@ -394,32 +442,11 @@ final class EditorModel: ObservableObject {
         exportTask = Task {
             defer {
                 try? FileManager.default.removeItem(at: staging)
-                session = nil; exporting = false; exportTask = nil
+                exporting = false; exportTask = nil
             }
             do {
-                let render = try await EditorEngine.build(snapshot)
-                try Task.checkCancellation()
-                guard let encoder = AVAssetExportSession(asset: render.asset, presetName: preset.exportPreset),
-                      encoder.supportedFileTypes.contains(format) else {
-                    throw EditorEngine.fail("Этот кодек или контейнер недоступен. Попробуйте H.264 / MP4.")
-                }
-                encoder.videoComposition = render.video
-                encoder.audioMix = render.audio
-                encoder.shouldOptimizeForNetworkUse = true
-                session = encoder
                 message = "Кодирование…"
-                if #available(macOS 15.0, *) {
-                    try await encoder.export(to: staging, as: format)
-                } else {
-                    encoder.outputURL = staging
-                    encoder.outputFileType = format
-                    await withCheckedContinuation { (continuation: CheckedContinuation<Void, Never>) in
-                        encoder.exportAsynchronously { continuation.resume() }
-                    }
-                    guard encoder.status == .completed else {
-                        throw encoder.error ?? EditorEngine.fail("Экспорт прерван.")
-                    }
-                }
+                try await EditorExporter.write(snapshot,to:staging,container:format,codec:codec,compression:compression,bitrate:bitrate)
                 try Task.checkCancellation()
                 if existed {
                     _ = try FileManager.default.replaceItemAt(url, withItemAt: staging)
@@ -435,8 +462,6 @@ final class EditorModel: ObservableObject {
     }
     func cancelExport() {
         exportTask?.cancel()
-        if #available(macOS 15.0, *) {
-            // The async export API responds to Task cancellation.
-        } else { session?.cancelExport() }
+        // The reader/writer loop checks cancellation between samples.
     }
 }
