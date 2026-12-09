@@ -14,9 +14,11 @@ enum EditorRegression {
         try layoutChecks()
         try check(near(EditorGain.linear(18),7.943282347) && near(EditorGain.linear(0),1) && EditorGain.linear(-60) == 0,"decibel conversion")
         for db in [-60.0,-20,0,6,12,18] {
-            let gain = EditorGain.linear(db)
-            let sum = (0..<EditorGain.routeCount(EditorGain.maximumLinear)).reduce(0.0) { $0+Double(EditorGain.routeGain(gain,index:$1)) }
-            try check(near(sum,gain),"gain route sum")
+            let gain = AudioGain.linear(db)
+            var samples:[Float] = [0.05,-0.05,0.9,-0.9]
+            AudioGain.apply(&samples,gain:Float(gain))
+            try check(near(Double(samples[0]),0.05*gain) && near(Double(samples[1]),-0.05*gain),"shared PCM gain")
+            try check(near(Double(samples[2]),min(1,0.9*gain)) && near(Double(samples[3]),-min(1,0.9*gain)),"shared PCM saturation")
         }
         let url = URL(fileURLWithPath:"/tmp/vihvater-editor-test.mov")
         let first = EditorClip(url:url,duration:12,kind:.video,offset:2,start:2,end:6)
@@ -81,29 +83,35 @@ enum EditorRegression {
         composition.clips.append(boosted)
         let rendered = try await EditorEngine.build(composition,preview:true)
         try check(rendered.video.renderSize == CGSize(width:720,height:1280),"preview dimensions")
-        try check(rendered.audio.inputParameters.count == 8,"audio gain uses eight synchronized tracks")
+        try check(rendered.audio.inputParameters.count == 1 && rendered.audio.inputParameters[0].audioTapProcessor != nil,"one physical audio track with PCM tap")
         let generator = AVAssetImageGenerator(asset:rendered.asset)
         generator.videoComposition = rendered.video
         let image = try await generator.image(at:EditorEngine.time(0.1))
         try check(image.image.width == 720 && image.image.height == 1280,"actual rendered preview frame")
         var unity = composition; unity.clips[1].volume = 1
         let live = try await EditorEngine.build(unity,preview:true)
-        try check(live.audio.inputParameters.count == 8,"reserve live boost routes at unity")
-        let updatedMix = live.routing.mix(composition)
-        try check(updatedMix.inputParameters.count == 8,"live gain updates existing routing")
-        var gainSum: Double = 0
-        for input in updatedMix.inputParameters {
-            var from: Float = 0; var to: Float = 0
-            var range = CMTimeRange()
-            try check(input.getVolumeRamp(for:EditorEngine.time(0.1),startVolume:&from,endVolume:&to,timeRange:&range),"read live gain")
-            gainSum += Double(from)
-        }
-        try check(near(gainSum,EditorGain.maximumLinear),"actual live mix +18 dB")
+        try check(live.audio.inputParameters.count == 1,"one tap at unity")
+        live.routing.update(composition)
+        try check(live.audio.inputParameters.count == 1 && !live.routing.failed,"live gain retains same audio mix")
         let quiet = folder.appendingPathComponent("quiet.wav")
         try makeTone(quiet,amplitude:0.05)
         var quietClip = try await EditorEngine.clip(quiet,kind:.audio)
         quietClip.start = boosted.start; quietClip.end = boosted.end; quietClip.volume = boosted.volume
         composition.clips[1] = quietClip
+        var edited = composition
+        var firstSound = quietClip; firstSound.end = firstSound.start+0.2; firstSound.volume = 1
+        var secondSound = quietClip; secondSound.id = UUID(); secondSound.offset = 0.2; secondSound.start += 0.2
+        edited.clips = [clip,firstSound,secondSound]
+        let editedRender = try await EditorEngine.build(edited,preview:true)
+        try check(editedRender.audio.inputParameters.count == 1,"two clips share one track")
+        let firstPeak = try await pcmPeak(editedRender,from:0.03,to:0.16)
+        let secondPeak = try await pcmPeak(editedRender,from:0.24,to:0.36)
+        try check(firstPeak > 0.025 && firstPeak < 0.08 && secondPeak > 0.25 && secondPeak < 0.55,"different clip gains on one track")
+        edited.clips[1].volume = EditorGain.maximumLinear; edited.clips[2].volume = 0
+        editedRender.routing.update(edited)
+        let raised = try await pcmPeak(editedRender,from:0.03,to:0.16)
+        let muted = try await pcmPeak(editedRender,from:0.24,to:0.36)
+        try check(raised > 0.25 && muted < 0.01,"live atomic gain and mute")
         let exported = folder.appendingPathComponent("export.mp4")
         try await EditorExporter.write(composition,to:exported,container:.mp4,codec:.h264,compression:.balanced,bitrate:800000)
         let exportedClip = try await EditorEngine.clip(exported)
@@ -112,6 +120,36 @@ enum EditorRegression {
         let peak = exportedWave.peak(from:0.05,to:0.3)
         try check(peak > 0.20 && peak < 0.8,"exported quiet tone amplified without clipping")
         print("Editor timeline, model, waveform, geometry, export and AVFoundation regression tests passed.")
+    }
+
+    private static func pcmPeak(_ render:EditorRender,from start:Double,to end:Double) async throws -> Float {
+        let asset:AVAsset = render.asset
+        let tracks = try await asset.loadTracks(withMediaType:.audio)
+        let reader = try AVAssetReader(asset:asset)
+        var settings = MicPCM.settings
+        settings[AVSampleRateKey] = 48000
+        settings[AVNumberOfChannelsKey] = 1
+        let output = AVAssetReaderAudioMixOutput(audioTracks:tracks,audioSettings:settings)
+        output.audioMix = render.audio
+        guard reader.canAdd(output) else { throw EditorEngine.fail("Editor regression: audio mix output") }
+        reader.add(output)
+        guard reader.startReading() else { throw reader.error ?? EditorEngine.fail("Editor regression: audio read") }
+        var peak:Float = 0
+        while let sample = output.copyNextSampleBuffer() {
+            let time = CMTimeGetSeconds(CMSampleBufferGetPresentationTimeStamp(sample))
+            let values = try MicPCM.samples(sample)
+            guard let format = CMSampleBufferGetFormatDescription(sample),
+                  let asbd = CMAudioFormatDescriptionGetStreamBasicDescription(format)?.pointee,
+                  asbd.mSampleRate > 0 else { throw EditorEngine.fail("Editor regression: invalid PCM format") }
+            let channels = Int(asbd.mChannelsPerFrame)
+            guard channels > 0 else { throw EditorEngine.fail("Editor regression: missing channels") }
+            for (index,value) in values.enumerated() {
+                let t = time+Double(index/channels)/asbd.mSampleRate
+                if t >= start && t < end { peak = max(peak,abs(value)) }
+            }
+        }
+        guard reader.status == .completed,!render.routing.failed else { throw reader.error ?? EditorEngine.fail("Editor regression: PCM tap failed") }
+        return peak
     }
 
     private static func layoutChecks() throws {

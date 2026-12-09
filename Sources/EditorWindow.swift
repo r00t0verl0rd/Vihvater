@@ -157,16 +157,14 @@ private struct EditorScreen: View {
                        in:EditorGain.minimum...EditorGain.maximum,onEditingChanged:{model.gainEditing($0)})
                     .controlSize(.small)
                 HStack {
-                    Button("−∞") { model.setGainDB(EditorGain.minimum) }
-                    Button("0 дБ") { model.setGainDB(0) }
-                    Button("+6 дБ") { model.setGainDB(6) }
-                    Button("+18 дБ") { model.setGainDB(EditorGain.maximum) }
+                    ForEach(AudioGain.presets, id:\.self) { db in
+                        Button(AudioGain.presetLabel(db)) { model.setGainDB(db) }
+                    }
                 }.controlSize(.small)
                 if let peak = model.estimatedPeak(clip) {
-                    let level = peak > 0 ? 20*log10(peak) : -60
-                    HStack { Text("Пик клипа (оценка)"); Spacer(); Text(String(format:"%.1f dBFS",level)).monospacedDigit() }.font(.caption2)
-                    ProgressView(value:min(1,max(0,(level+60)/60))).tint(peak >= 1 ? .red : .green)
-                    if peak >= 1 { Label("Риск клиппинга: пик ≥ 0 dBFS",systemImage:"exclamationmark.triangle.fill").font(.caption2).foregroundStyle(.orange) }
+                    HStack { Text("Пик клипа (оценка)"); Spacer(); Text(AudioGain.peakLabel(peak)).monospacedDigit() }.font(.caption2)
+                    ProgressView(value:AudioGain.meter(peak)).tint(AudioGain.overloaded(peak) ? .red : .green)
+                    if AudioGain.overloaded(peak) { Label(AudioGain.overloadMessage,systemImage:"exclamationmark.triangle.fill").font(.caption2).foregroundStyle(.orange) }
                 } else if clip.volume > 1 {
                     Label("Возможна перегрузка звука",systemImage:"exclamationmark.triangle").font(.caption2).foregroundStyle(.orange)
                 }

@@ -59,10 +59,11 @@ if [[ -n "${VIHVATER_MODULE_CACHE:-}" ]]; then
   mkdir -p "$VIHVATER_MODULE_CACHE"
   swift_flags+=(-module-cache-path "$VIHVATER_MODULE_CACHE")
 fi
-xcrun swiftc "${swift_flags[@]}" -sdk "$sdk" \
+xcrun clang -std=c11 -O3 -Wall -Wextra -Werror -arch arm64 -isysroot "$sdk" -mmacosx-version-min=13.0 -c Sources/AudioDSP.c -o "$stage/AudioDSP.o"
+xcrun swiftc "${swift_flags[@]}" -sdk "$sdk" -import-objc-header Sources/AudioDSP.h "$stage/AudioDSP.o" \
   -target arm64-apple-macos13.0 Sources/*.swift \
   -framework AppKit -framework ScreenCaptureKit -framework AVFoundation \
-  -framework VideoToolbox -framework CoreMedia -framework CoreVideo -framework AudioToolbox \
+  -framework VideoToolbox -framework CoreMedia -framework CoreVideo -framework AudioToolbox -framework MediaToolbox \
   -framework Metal -framework QuartzCore -framework SwiftUI -framework AVKit \
   -o "$app/Contents/MacOS/Vihvater"
 actual_archs="$(xcrun lipo -archs "$app/Contents/MacOS/Vihvater")"

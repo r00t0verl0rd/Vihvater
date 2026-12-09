@@ -12,9 +12,11 @@ final class App: NSObject, NSApplicationDelegate, NSWindowDelegate, NSPopoverDel
     private var openButton: NSButton?
     private var clearCanvasButton: NSButton?
     private var closeCanvasButton: NSButton?
-    private let micGain = NSSlider(value: 0,minValue: 0,maxValue: 18,target: nil,action: nil)
-    private let micGainLabel = NSTextField(labelWithString: "+0 дБ")
+    private let micGain = NSSlider(value:0,minValue:AudioGain.minimum,maxValue:AudioGain.maximum,target:nil,action:nil)
+    private let micGainLabel = NSTextField(labelWithString:AudioGain.label(1))
+    private let micLevelLabel = NSTextField(labelWithString:"Пик микрофона")
     private let micMeter = NSLevelIndicator()
+    private var micGainPresets:[NSButton] = []
     private let micCheck = NSButton(title: "Проверить",target: nil,action: nil)
     private var micPreview: MicPreview?
     private var micGeneration = 0
@@ -200,14 +202,15 @@ final class App: NSObject, NSApplicationDelegate, NSWindowDelegate, NSPopoverDel
         calligraphy.minimumWidth=savedSetting("penMinimumWidth",0.025,0,0.5)
         calligraphy.taper=savedSetting("penTaper",0.76,0,1)
         calligraphy.smoothing=savedSetting("penSmoothing",0.85,0,1)
-        micGain.doubleValue = max(0,min(18,defaults.double(forKey: "micGainDB")))
+        micGain.doubleValue = AudioGain.clamp(defaults.double(forKey:"micGainDB"))
         micGain.target = self; micGain.action = #selector(micGainChanged(_:))
         micGain.isContinuous = true
         micGain.toolTip = "Цифровое усиление только для записи Vihvater"
         micGain.widthAnchor.constraint(equalToConstant: 160).isActive = true
-        micGainLabel.widthAnchor.constraint(equalToConstant: 55).isActive = true
+        micGainLabel.widthAnchor.constraint(equalToConstant:65).isActive = true
+        micGainLabel.font = .monospacedDigitSystemFont(ofSize:12,weight:.regular)
         micMeter.minValue = 0; micMeter.maxValue = 1
-        micMeter.warningValue = 0.9; micMeter.criticalValue = 0.99
+        micMeter.warningValue = AudioGain.meter(0.9); micMeter.criticalValue = AudioGain.meter(1)
         micMeter.levelIndicatorStyle = .continuousCapacity
         micMeter.widthAnchor.constraint(equalToConstant: 140).isActive = true
         micCheck.target = self; micCheck.action = #selector(toggleMicPreview)
@@ -228,12 +231,19 @@ final class App: NSObject, NSApplicationDelegate, NSWindowDelegate, NSPopoverDel
             row.orientation = .horizontal; row.spacing = 12
             stack.addArrangedSubview(row)
             if control === microphone {
-                let gainTitle = NSTextField(labelWithString:"Усиление входа")
+                let gainTitle = NSTextField(labelWithString:"Усиление")
                 gainTitle.widthAnchor.constraint(equalToConstant: 145).isActive = true
                 stack.addArrangedSubview(NSStackView(views:[gainTitle,micGain,micGainLabel]))
-                let levelTitle = NSTextField(labelWithString:"Уровень микрофона")
-                levelTitle.widthAnchor.constraint(equalToConstant: 145).isActive = true
-                stack.addArrangedSubview(NSStackView(views:[levelTitle,micMeter,micCheck]))
+                micGainPresets = AudioGain.presets.enumerated().map { index,db in
+                    let button = NSButton(title:AudioGain.presetLabel(db),target:self,action:#selector(micGainPreset(_:)))
+                    button.tag = index; button.controlSize = .small; button.bezelStyle = .rounded
+                    return button
+                }
+                let indent = NSView(); indent.widthAnchor.constraint(equalToConstant:145).isActive = true
+                stack.addArrangedSubview(NSStackView(views:[indent]+micGainPresets.map { $0 as NSView }))
+                micLevelLabel.widthAnchor.constraint(equalToConstant:145).isActive = true
+                micLevelLabel.font = .monospacedDigitSystemFont(ofSize:12,weight:.regular)
+                stack.addArrangedSubview(NSStackView(views:[micLevelLabel,micMeter,micCheck]))
             }
         }
         if let last = stack.arrangedSubviews.last { stack.setCustomSpacing(12,after:last) }
@@ -340,18 +350,24 @@ final class App: NSObject, NSApplicationDelegate, NSWindowDelegate, NSPopoverDel
     private func updateMicControls() {
         let enabled = selectedMic != nil && !busy && !recording
         micGain.isEnabled = enabled; micCheck.isEnabled = enabled
+        micGainPresets.forEach { $0.isEnabled = enabled }
+    }
+    @objc private func micGainPreset(_ sender:NSButton) {
+        guard AudioGain.presets.indices.contains(sender.tag),micGain.isEnabled else { return }
+        micGain.doubleValue = AudioGain.presets[sender.tag]; micGainChanged(micGain)
     }
     @objc func micGainChanged(_ sender: NSSlider) {
         defaults.set(sender.doubleValue,forKey:"micGainDB"); updateMicMeter()
     }
     private func updateMicMeter() {
-        micGainLabel.stringValue = String(format:"+%.0f дБ",micGain.doubleValue)
-        let amplified = rawPeak * pow(10,micGain.doubleValue/20)
-        micMeter.doubleValue = min(1,amplified)
-        // The level indicator itself shows clipping. Keep the warning
-        // available as a tooltip without a permanent text row.
-        let hint = previewRequested && amplified >= 0.99 ? "Перегрузка — уменьшите усиление" : "Уровень микрофона"
-        if micMeter.toolTip != hint { micMeter.toolTip = hint }
+        let gain = AudioGain.linear(micGain.doubleValue)
+        micGainLabel.stringValue = AudioGain.label(gain)
+        let amplified = rawPeak*gain
+        let overloaded = previewRequested && AudioGain.overloaded(amplified)
+        micMeter.doubleValue = AudioGain.meter(amplified)
+        micLevelLabel.stringValue = overloaded ? "⚠ Перегрузка" : (previewRequested ? "Пик " + AudioGain.peakLabel(amplified) : "Пик микрофона")
+        micLevelLabel.textColor = overloaded ? .systemOrange : .secondaryLabelColor
+        micMeter.toolTip = overloaded ? AudioGain.overloadMessage : "Пик микрофона после усиления"
     }
     @objc func toggleMicPreview() {
         if previewRequested { stopMicPreview(); return }

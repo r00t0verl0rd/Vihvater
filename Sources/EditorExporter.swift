@@ -85,6 +85,7 @@ enum EditorExporter {
         }
         guard reader.status != .failed,reader.status != .cancelled else { throw reader.error ?? EditorEngine.fail("Ошибка чтения.") }
         try Task.checkCancellation()
+        guard !render.routing.failed else { throw EditorEngine.fail("Не удалось обработать PCM звука при экспорте.") }
         await withCheckedContinuation { (c:CheckedContinuation<Void,Never>) in writer.finishWriting { c.resume() } }
         try Task.checkCancellation()
         guard writer.status == .completed else { throw writer.error ?? EditorEngine.fail("Не удалось завершить экспорт.") }

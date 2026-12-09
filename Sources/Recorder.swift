@@ -153,7 +153,7 @@ final class Recorder: NSObject, SCStreamOutput, SCStreamDelegate, AVCaptureAudio
             }
             s.addInput(input)
             s.addOutput(output)
-            if gainDB > 0 { output.audioSettings = MicPCM.settings }
+            if AudioGain.linear(gainDB) != 1 { output.audioSettings = MicPCM.settings }
             output.setSampleBufferDelegate(self, queue: queue)
             let ai = AVAssetWriterInput(mediaType: .audio, outputSettings: [
                 AVFormatIDKey: kAudioFormatMPEG4AAC,
@@ -171,7 +171,7 @@ final class Recorder: NSObject, SCStreamOutput, SCStreamDelegate, AVCaptureAudio
         guard w.startWriting() else { throw w.error ?? CaptureFailure.message("Ошибка создания видеофайла.") }
         queue.sync {
             writer = w; video = v; audio = a; stream = sc; mic = session; target = url
-            gain = Float(pow(10, max(0, min(18, gainDB)) / 20))
+            gain = Float(AudioGain.linear(gainDB))
             frameDuration = CMTime(value:1,timescale:Int32(fps))
         }
         do {

@@ -41,10 +41,7 @@ enum MicPCM {
     static func amplified(_ sample: CMSampleBuffer, gain: Float) throws -> CMSampleBuffer {
         let (format,frameBytes,_,bytes) = try layout(sample)
         var values = try samples(sample)
-        for i in values.indices {
-            let value = values[i] * gain
-            values[i] = value.isFinite ? max(-1, min(1, value)) : 0
-        }
+        AudioGain.apply(&values,gain:gain)
         var block: CMBlockBuffer?
         guard CMBlockBufferCreateWithMemoryBlock(allocator: kCFAllocatorDefault,
                   memoryBlock: nil, blockLength: bytes, blockAllocator: kCFAllocatorDefault,

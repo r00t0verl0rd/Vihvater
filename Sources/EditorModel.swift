@@ -89,8 +89,8 @@ final class EditorModel: ObservableObject {
         applyLiveMix()
     }
     private func applyLiveMix() {
-        guard let route = audioRouting,readyRevision == revision,let item = player.currentItem else { return }
-        item.audioMix = route.mix(project)
+        guard let route = audioRouting,readyRevision == revision else { return }
+        route.update(project)
     }
     private func refreshAfterChange(_ old:EditorProject) {
         var normalized = old
@@ -349,7 +349,7 @@ final class EditorModel: ObservableObject {
                 if self.sourceSizes != render.sourceSizes { self.sourceSizes = render.sourceSizes }
                 let item = render.playerItem()
                 self.audioRouting = render.routing
-                item.audioMix = render.routing.mix(self.project)
+                render.routing.update(self.project)
                 self.player.replaceCurrentItem(with:item)
                 self.itemObservation = item.observe(\.status,options:[.initial,.new]) { [weak self] _,_ in
                     DispatchQueue.main.async {
@@ -397,6 +397,7 @@ final class EditorModel: ObservableObject {
     }
     func tick() {
         guard playing else { return }
+        if audioRouting?.failed == true { message = "Не удалось обработать PCM звука."; pause(); return }
         let t = CMTimeGetSeconds(player.currentTime())
         if t.isFinite {
             let next = min(project.duration, max(0, t))

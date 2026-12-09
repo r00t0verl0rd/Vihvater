@@ -1,19 +1,7 @@
 import AppKit
 @preconcurrency import AVFoundation
 import CoreMedia
-
-enum EditorGain {
-    static let minimum = -60.0
-    static let maximum = 18.0
-    static let maximumLinear = pow(10.0,maximum/20)
-    static func linear(_ db: Double) -> Double { db <= minimum ? 0 : pow(10,min(maximum,db)/20) }
-    // AVAudioMix accepts only 0...1 per track. Sum synchronized copies;
-    // reserve enough routes in preview so slider changes never rebuild video.
-    static func routeCount(_ gain: Double) -> Int { max(1,Int(ceil(min(maximumLinear,max(0,gain))))) }
-    static func routeGain(_ gain: Double,index: Int) -> Float { Float(max(0,min(1,gain-Double(index)))) }
-    static func db(_ gain: Double) -> Double { gain > 0 ? max(minimum,min(maximum,20*log10(gain))) : minimum }
-    static func label(_ gain: Double) -> String { gain <= 0 ? "−∞ дБ" : String(format:"%+.1f дБ",db(gain)) }
-}
+import MediaToolbox
 
 enum EditorKind: String, Codable, Sendable {
     case video, audio
@@ -164,29 +152,62 @@ struct EditorProject: Equatable, Codable, Sendable {
     }
 }
 
+struct EditorAudioSegment {
+    let id: UUID
+    let range: CMTimeRange
+}
 struct EditorAudioRoute {
-    let tracks: [CMPersistentTrackID]
-    let segments: [UUID: CMTime]
+    let track: CMPersistentTrackID
+    let segments: [EditorAudioSegment]
 }
 struct EditorAudioRouting {
-    let routes: [EditorAudioRoute]
-    func mix(_ project: EditorProject) -> AVMutableAudioMix {
+    struct Route {
+        let tap: MTAudioProcessingTap
+        let track: CMPersistentTrackID
+        let ids: [UUID]
+    }
+    let routes: [Route]
+    let mix: AVMutableAudioMix
+    init(routes source:[EditorAudioRoute],project:EditorProject) throws {
         let clips = Dictionary(uniqueKeysWithValues:project.clips.map { ($0.id,$0) })
-        var inputs: [AVAudioMixInputParameters] = []
-        for route in routes {
-            let parameters = route.tracks.map { id in
-                let value = AVMutableAudioMixInputParameters(); value.trackID = id; return value
+        var routes:[Route] = []
+        var inputs:[AVAudioMixInputParameters] = []
+        for route in source {
+            let segments = route.segments.sorted { CMTimeCompare($0.range.start,$1.range.start) < 0 }
+            let starts = segments.map { CMTimeGetSeconds($0.range.start) }
+            let ends = segments.map { CMTimeGetSeconds(CMTimeRangeGetEnd($0.range)) }
+            let gains = segments.map { segment -> Float in
+                guard let clip = clips[segment.id],!project.muted(clip.kind,clip.lane) else { return 0 }
+                return Float(clip.volume)
             }
-            for (id,at) in route.segments.sorted(by: { CMTimeCompare($0.value,$1.value) < 0 }) {
-                guard let clip = clips[id] else { continue }
-                let volume = project.muted(clip.kind,clip.lane) ? 0 : clip.volume
-                for (index,parameter) in parameters.enumerated() {
-                    parameter.setVolume(EditorGain.routeGain(volume,index:index),at:at)
-                }
+            guard let pointer = VihvaterGainTapCreate(starts,ends,gains,segments.count) else {
+                throw EditorEngine.fail("Не удалось создать процессор усиления звука.")
             }
-            inputs.append(contentsOf:parameters)
+            let tap = Unmanaged<MTAudioProcessingTap>.fromOpaque(pointer).takeRetainedValue()
+            let parameter = AVMutableAudioMixInputParameters()
+            parameter.trackID = route.track
+            parameter.audioTapProcessor = tap
+            inputs.append(parameter)
+            routes.append(Route(tap:tap,track:route.track,ids:segments.map(\.id)))
         }
-        let result = AVMutableAudioMix(); result.inputParameters = inputs; return result
+        let mix = AVMutableAudioMix(); mix.inputParameters = inputs
+        self.mix = mix; self.routes = routes
+    }
+    // Update atomics only. Neither AVPlayerItem nor AVAudioMix is replaced.
+    func update(_ project:EditorProject) {
+        let clips = Dictionary(uniqueKeysWithValues:project.clips.map { ($0.id,$0) })
+        for route in routes {
+            let pointer = Unmanaged.passUnretained(route.tap).toOpaque()
+            for (index,id) in route.ids.enumerated() {
+                let gain:Float
+                if let clip = clips[id],!project.muted(clip.kind,clip.lane) { gain = Float(clip.volume) }
+                else { gain = 0 }
+                VihvaterGainTapSet(pointer,index,gain)
+            }
+        }
+    }
+    var failed:Bool {
+        routes.contains { VihvaterGainTapFailed(Unmanaged.passUnretained($0.tap).toOpaque()) != 0 }
     }
 }
 struct EditorRender {
@@ -296,10 +317,7 @@ enum EditorEngine {
                 guard let audioTrack = composition.addMutableTrack(withMediaType: .audio, preferredTrackID: kCMPersistentTrackID_Invalid) else {
                     throw fail("Не удалось создать аудиодорожку.")
                 }
-                let maxGain = clips.filter { $0.audioDetached != true }.map(\.volume).max() ?? 0
-                let count = EditorGain.routeCount(preview ? EditorGain.maximumLinear : maxGain)
-                var audioTracks = [audioTrack]
-                var segments: [UUID: CMTime] = [:]
+                var segments: [EditorAudioSegment] = []
                 for clip in clips {
                     try Task.checkCancellation()
                     let source = asset(clip.url)
@@ -338,22 +356,15 @@ enum EditorEngine {
                         let intersection = requested.intersection(range)
                         if intersection.isValid && CMTimeCompare(intersection.duration, .zero) > 0 {
                             let position = CMTimeAdd(at, CMTimeSubtract(intersection.start, requested.start))
-                            // Allocate extra tracks only after finding real audio.
-                            while audioTracks.count < count {
-                                guard let extra = composition.addMutableTrack(withMediaType:.audio,preferredTrackID:kCMPersistentTrackID_Invalid) else {
-                                    throw fail("Не удалось создать дорожку усиления.")
-                                }
-                                audioTracks.append(extra)
-                            }
-                            for destination in audioTracks { try destination.insertTimeRange(intersection,of:track,at:position) }
-                            segments[clip.id] = position
+                            try audioTrack.insertTimeRange(intersection,of:track,at:position)
+                            segments.append(EditorAudioSegment(id:clip.id,range:CMTimeRange(start:position,duration:intersection.duration)))
                         }
                     } else if kind == .audio { throw fail("Аудио недоступно: " + clip.name) }
                 }
                 if audioTrack.segments.isEmpty {
-                    for track in audioTracks { composition.removeTrack(track) }
+                    composition.removeTrack(audioTrack)
                 } else {
-                    routes.append(EditorAudioRoute(tracks:audioTracks.map(\.trackID),segments:segments))
+                    routes.append(EditorAudioRoute(track:audioTrack.trackID,segments:segments))
                 }
             }
         }
@@ -389,7 +400,7 @@ enum EditorEngine {
         video.renderSize = canvas
         video.frameDuration = CMTime(value: 1, timescale: Int32(project.fps))
         video.instructions = instructions
-        let routing = EditorAudioRouting(routes:routes)
-        return EditorRender(asset:composition,video:video,audio:routing.mix(project),sourceSizes:sourceSizes,routing:routing)
+        let routing = try EditorAudioRouting(routes:routes,project:project)
+        return EditorRender(asset:composition,video:video,audio:routing.mix,sourceSizes:sourceSizes,routing:routing)
     }
 }
