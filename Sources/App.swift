@@ -906,8 +906,8 @@ final class App: NSObject, NSApplicationDelegate, NSWindowDelegate, NSPopoverDel
             let tip = visible ? "Закрыть холст, сохранив рисунок" : "Открыть холст"
             if openButton?.title != title {
                 openButton?.title = title
-                openButton?.image = NSImage(systemSymbolName:visible ? "xmark" : "rectangle",accessibilityDescription:tip)
-                openButton?.imagePosition = .imageLeading
+                openButton?.image = nil
+                openButton?.imagePosition = .noImage
                 openButton?.toolTip = tip
             }
         }
@@ -1161,6 +1161,10 @@ final class App: NSObject, NSApplicationDelegate, NSWindowDelegate, NSPopoverDel
         var boardControls:[NSView] = []
         if !isFullScreenMode {
             let open = button(isBoard ? "Открыть" : "Выбрать",isBoard ? "rectangle" : "viewfinder",#selector(toggleCanvas),isBoard ? "Открыть холст" : "Выбрать область экрана")
+            if isBoard {
+                open.image = nil
+                open.imagePosition = .noImage
+            }
             open.widthAnchor.constraint(equalToConstant:84).isActive = true
             openButton = open
             if !isBoard { boardControls.append(open) }
