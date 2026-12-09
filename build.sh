@@ -65,7 +65,7 @@ for arch in "${archs[@]}"; do
     -target "$arch-apple-macos13.0" Sources/*.swift \
     -framework AppKit -framework ScreenCaptureKit -framework AVFoundation \
     -framework VideoToolbox -framework CoreMedia -framework CoreVideo -framework AudioToolbox \
-    -framework Metal -framework QuartzCore \
+    -framework Metal -framework QuartzCore -framework SwiftUI -framework AVKit \
     -o "$stage/Vihvater-$arch"
 done
 if [[ "$universal" == 1 ]]; then

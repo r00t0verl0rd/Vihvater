@@ -43,6 +43,8 @@ final class App: NSObject, NSApplicationDelegate, NSWindowDelegate, NSPopoverDel
     private var pressureEnabled = true
     private var pressureToggle: NSButton?
     var recorder: Recorder?
+    private var editorWindow: EditorWindow?
+    private var recordingURL: URL?
     var recording = false
     var busy = false
     var started: Date?
@@ -250,6 +252,8 @@ final class App: NSObject, NSApplicationDelegate, NSWindowDelegate, NSPopoverDel
         menu.addItem(withTitle: "Настройки", action: #selector(showSettings), keyEquivalent: "").target = self
         stopItem = menu.addItem(withTitle: "Начать запись", action: #selector(toggleRecord), keyEquivalent: "")
         stopItem.target = self
+        menu.addItem(withTitle: "Видеоредактор", action: #selector(showEditor), keyEquivalent: "").target = self
+        menu.addItem(withTitle: "Последняя запись в редактор", action: #selector(editLastRecording), keyEquivalent: "").target = self
         menu.addItem(withTitle: "Панель рисования", action: #selector(showTools), keyEquivalent: "").target = self
         menu.addItem(withTitle: "Перо", action: #selector(showPenSettings), keyEquivalent: "").target = self
         menu.addItem(.separator())
@@ -262,6 +266,8 @@ final class App: NSObject, NSApplicationDelegate, NSWindowDelegate, NSPopoverDel
         let penItem=appMenu.addItem(withTitle:"Перо",action:#selector(showPenSettings),keyEquivalent:"p")
         penItem.target=self; penItem.keyEquivalentModifierMask=[.command,.shift]
         appMenu.addItem(withTitle: "Начать / остановить", action: #selector(toggleRecord), keyEquivalent: "r").target = self
+        appMenu.addItem(withTitle: "Видеоредактор", action: #selector(showEditor), keyEquivalent: "e").target = self
+        appMenu.addItem(withTitle: "Последняя запись в редактор", action: #selector(editLastRecording), keyEquivalent: "").target = self
         appMenu.addItem(withTitle: "Отменить штрих", action: #selector(undo), keyEquivalent: "z").target = self
         let redoItem = appMenu.addItem(withTitle: "Повторить штрих", action: #selector(redo), keyEquivalent: "Z")
         redoItem.target = self; redoItem.keyEquivalentModifierMask = [.command,.shift]
@@ -1395,6 +1401,41 @@ final class App: NSObject, NSApplicationDelegate, NSWindowDelegate, NSPopoverDel
     @objc func redo() { ink?.redoStroke() }
     @objc func clear() { ink?.clear() }
 
+    @objc func showEditor() {
+        guard !recording, !busy, savePanel == nil, selector == nil else { return }
+        if let editor = editorWindow, editor.window?.isVisible == true {
+            NSApp.activate(ignoringOtherApps: true)
+            editor.window?.makeKeyAndOrderFront(nil)
+            return
+        }
+        guard dialogDepth == 0 else { return }
+        closeSettings()
+        finishResize()
+        let editor = editorWindow ?? EditorWindow()
+        editorWindow = editor
+        let snapshot = lowerDrawingWindows()
+        editor.didClose = { [weak self] in
+            guard let self = self else { return }
+            self.restoreDrawingWindows(snapshot)
+            self.editorWindow?.didClose = nil
+        }
+        NSApp.activate(ignoringOtherApps: true)
+        editor.showWindow(nil)
+        editor.window?.makeKeyAndOrderFront(nil)
+    }
+    @objc func editLastRecording() {
+        guard !recording, !busy, savePanel == nil, selector == nil else { return }
+        guard let path = defaults.string(forKey: "lastEditorRecording"),
+              FileManager.default.fileExists(atPath: path) else {
+            if dialogDepth == 0 { alert(CaptureFailure.message("Последняя запись недоступна. Откройте видео в редакторе.")) }
+            return
+        }
+        showEditor()
+        if let editor = editorWindow, editor.window?.isVisible == true {
+            editor.model.addVideos([URL(fileURLWithPath: path)])
+        }
+    }
+
     @objc func toggleRecord() {
         if let panel = savePanel {
             NSApp.activate(ignoringOtherApps:true)
@@ -1587,7 +1628,7 @@ final class App: NSObject, NSApplicationDelegate, NSWindowDelegate, NSPopoverDel
             let device = microphones.indices.contains(deviceIndex) ? microphones[deviceIndex] : nil
             let r = Recorder(onFailure: { [weak self] _ in Task { @MainActor in if self?.recording == true { await self?.stopRecording() } } })
             try await r.start(filter:filter,configuration:config,bitrate:videoBitrates[bitrate.indexOfSelectedItem],fps:frameRate,container:videoContainer,codec:videoCodec,compression:compressionMode,microphone:device,gainDB:micGain.doubleValue,url:url)
-            recorder = r; recording = true; started = Date()
+            recorder = r; recording = true; started = Date(); recordingURL = url
             regionBorderView?.recording = true
             stopItem.title = "Остановить запись"; recordButton?.title = "Стоп"
             updateStatusIcon()
@@ -1655,8 +1696,11 @@ final class App: NSObject, NSApplicationDelegate, NSWindowDelegate, NSPopoverDel
         setBusy(true); timer?.invalidate(); timer = nil
         recordButton?.title = "Сохранение…"
         stopItem.title = "Сохранение…"
-        do { try await r.stop() }
-        catch { alert(error) }
+        do {
+            try await r.stop()
+            if let url = recordingURL { defaults.set(url.path, forKey: "lastEditorRecording") }
+        } catch { alert(error) }
+        recordingURL = nil
         recorder = nil; recording = false; started = nil
         regionBorderView?.recording = false
         stopItem.title = "Начать запись"; recordButton?.title = "Запись"; updateStatusIcon()
@@ -1666,6 +1710,7 @@ final class App: NSObject, NSApplicationDelegate, NSWindowDelegate, NSPopoverDel
         _ = presentAlert(NSAlert(error:error))
     }
     @objc func quit() {
+        if editorWindow?.model.exporting == true { return }
         if busy && recording { return } // Do not interrupt video finalization.
         if let panel = savePanel { panel.cancel(nil) }
         if recording { Task { await stopRecording(); NSApp.terminate(nil) } }
@@ -1744,6 +1789,7 @@ final class App: NSObject, NSApplicationDelegate, NSWindowDelegate, NSPopoverDel
         print("Paper palette control availability tests passed.")
     }
     func applicationShouldTerminate(_ sender: NSApplication) -> NSApplication.TerminateReply {
+        if editorWindow?.model.exporting == true { return .terminateCancel }
         if busy && recording { return .terminateCancel }
         if let panel = savePanel { panel.cancel(nil) }
         closeSettings()
