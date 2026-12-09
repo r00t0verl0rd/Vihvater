@@ -13,7 +13,7 @@ done
 # Compile and run all build tools natively, even if Terminal uses Rosetta.
 [[ "$(/usr/sbin/sysctl -n hw.optional.arm64 2>/dev/null || true)" == 1 ]] || { echo "Apple Silicon (arm64) is required." >&2; exit 1; }
 if [[ "$(uname -m)" != arm64 ]]; then
-  exec /usr/bin/arch -arm64 /bin/bash "$0" "$@"
+  exec /usr/bin/arch -arm64 /bin/bash ./build.sh "$@"
 fi
 printf 'Building for: arm64\n'
 if [[ -e Vihvater.app || -L Vihvater.app ]]; then
