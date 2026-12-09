@@ -286,6 +286,17 @@ private struct EditorScreen: View {
                 Divider()
                 Button("Видеодорожка") { model.addLane(.video) }.disabled(model.project.videoLanes >= 24)
                 Button("Аудиодорожка") { model.addLane(.audio) }.disabled(model.project.audioLanes >= 24)
+                Divider()
+                Menu("Удалить видеодорожку") {
+                    ForEach(0..<model.project.videoLanes,id:\.self) { lane in
+                        Button("Видео \(lane+1)") { model.requestRemoveLane(.video,lane) }
+                    }
+                }.disabled(model.project.videoLanes <= 1)
+                Menu("Удалить аудиодорожку") {
+                    ForEach(0..<model.project.audioLanes,id:\.self) { lane in
+                        Button("Аудио \(lane+1)") { model.requestRemoveLane(.audio,lane) }
+                    }
+                }.disabled(model.project.audioLanes <= 1)
             } label:{ Label("Добавить",systemImage:"plus") }.disabled(model.locked)
             tool("Разделить · ⌘B","scissors") { model.split() }.disabled(model.locked)
             tool("Удалить со сдвигом · ⇧Delete","arrow.left.to.line") { model.rippleDelete() }.disabled(model.locked || model.clip == nil)
@@ -341,6 +352,10 @@ private struct EditorScreen: View {
             .confirmationDialog("Очистить монтаж? Исходные файлы останутся.",isPresented:$model.showReset,titleVisibility:.visible) {
                 Button("Очистить",role:.destructive) { model.clear() }
             }
+            .alert("Удалить дорожку с клипами?",isPresented:$model.showLaneRemoval) {
+                Button("Удалить",role:.destructive) { model.confirmLaneRemoval() }
+                Button("Отмена",role:.cancel) { model.cancelLaneRemoval() }
+            } message: { Text(model.laneRemovalText) }
     }
 }
 

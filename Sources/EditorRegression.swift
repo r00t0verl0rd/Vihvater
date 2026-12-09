@@ -25,6 +25,8 @@ enum EditorRegression {
         let first = EditorClip(url:url,duration:12,kind:.video,offset:2,start:2,end:6)
         let second = EditorClip(url:url,duration:5,kind:.video,offset:8,end:4)
         var project = EditorProject()
+        try check(project.videoLanes == 1 && project.audioLanes == 1,"one default track per kind")
+        project.videoLanes = 2
         project.clips = [first,second]
         try check(project.validated(),"valid project")
         var proposed = first; proposed.id = UUID()
@@ -39,6 +41,20 @@ enum EditorRegression {
         var portrait = first; portrait.sourceWidth = 1080; portrait.sourceHeight = 1920
         let box = portrait.frame(in:CGSize(width:1920,height:1080),source:CGSize(width:1080,height:1920))
         try check(near(box.height,1080) && near(box.width,607.5) && near(box.midX,960),"portrait fit geometry")
+        var tracks = project; tracks.videoLanes = 3; tracks.audioLanes = 2
+        var third = first; third.id = UUID(); third.lane = 2; tracks.clips.append(third)
+        tracks.hiddenVideo = [0,2]; tracks.mutedVideo = [1,2]
+        let trackModel = EditorModel(project:tracks)
+        trackModel.requestRemoveLane(.video,0)
+        try check(trackModel.showLaneRemoval && trackModel.project == tracks,"occupied track confirmation")
+        trackModel.cancelLaneRemoval()
+        try check(trackModel.project == tracks,"cancel track deletion")
+        trackModel.requestRemoveLane(.video,0); trackModel.confirmLaneRemoval()
+        try check(trackModel.project.videoLanes == 2 && trackModel.project.clips.count == 1 && trackModel.project.clips[0].lane == 1 && trackModel.project.hiddenVideo == [1] && trackModel.project.mutedVideo == [0,1],"remove track shifts clips and flags")
+        trackModel.undo(); try check(trackModel.project == tracks,"undo track deletion")
+        trackModel.requestRemoveLane(.audio,1)
+        try check(trackModel.project.audioLanes == 1 && !trackModel.showLaneRemoval,"empty track removed directly")
+        trackModel.requestRemoveLane(.audio,0); try check(trackModel.project.audioLanes == 1,"last track protected")
         let restored = try JSONDecoder().decode(EditorProject.self,from:JSONEncoder().encode(project))
         try check(restored == project,"project serialization")
         var audioProject = EditorProject()

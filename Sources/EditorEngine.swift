@@ -75,8 +75,8 @@ enum EditorPreset: String, CaseIterable, Identifiable, Codable, Sendable {
 
 struct EditorProject: Equatable, Codable, Sendable {
     var clips: [EditorClip] = []
-    var videoLanes = 2
-    var audioLanes = 3
+    var videoLanes = 1
+    var audioLanes = 1
     var mutedVideo: Set<Int> = []
     var mutedAudio: Set<Int> = []
     var hiddenVideo: Set<Int> = []
@@ -86,6 +86,23 @@ struct EditorProject: Equatable, Codable, Sendable {
     var hasVideo: Bool { clips.contains { $0.kind == .video } }
     var firstVideo: EditorClip? { clips.filter { $0.kind == .video }.min { ($0.lane,$0.offset) < ($1.lane,$1.offset) } }
     func lanes(_ kind: EditorKind) -> Int { kind == .video ? videoLanes : audioLanes }
+    mutating func removeLane(_ kind:EditorKind,_ lane:Int) -> Bool {
+        guard lanes(kind)>1,(0..<lanes(kind)).contains(lane) else { return false }
+        clips.removeAll { $0.kind == kind && $0.lane == lane }
+        for index in clips.indices where clips[index].kind == kind && clips[index].lane > lane {
+            clips[index].lane -= 1
+        }
+        func shifted(_ values:Set<Int>) -> Set<Int> {
+            Set(values.filter { $0 != lane }.map { $0 > lane ? $0-1 : $0 })
+        }
+        if kind == .video {
+            videoLanes -= 1
+            mutedVideo = shifted(mutedVideo); hiddenVideo = shifted(hiddenVideo)
+        } else {
+            audioLanes -= 1; mutedAudio = shifted(mutedAudio)
+        }
+        return true
+    }
     func muted(_ kind: EditorKind, _ lane: Int) -> Bool {
         (kind == .video ? mutedVideo : mutedAudio).contains(lane)
     }

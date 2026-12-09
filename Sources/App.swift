@@ -765,7 +765,8 @@ final class App: NSObject, NSApplicationDelegate, NSWindowDelegate, NSPopoverDel
         }
         let style: NSWindow.StyleMask = [.borderless]
         let p = KeyPanel(contentRect: frame, styleMask: style, backing: .buffered, defer: false)
-        p.level = board ? NSWindow.Level(rawValue: NSWindow.Level.mainMenu.rawValue + 1) : .floating
+        p.level = board ? .normal : .floating
+        if board { p.isFloatingPanel = false }
         p.title = ""
         p.delegate = self
         p.isOpaque = board
@@ -1473,12 +1474,13 @@ final class App: NSObject, NSApplicationDelegate, NSWindowDelegate, NSPopoverDel
     @objc func redo() { ink?.redoStroke() }
     @objc func clear() { ink?.clear() }
 
-    // The editor is a normal window, not a modal session. Lower the canvas
-    // while it is visible; never disable the toolbar or drawing mouse events.
+    // A board always has normal window stacking, unlike the drawing overlay.
     private func syncEditorWindowLevels(editorVisible:Bool) {
         guard dialogDepth == 0 else { return }
-        canvas?.level = editorVisible ? .normal : (isBoard ? NSWindow.Level(rawValue:NSWindow.Level.mainMenu.rawValue+1) : .floating)
-        regionBorder?.level = editorVisible ? .normal : NSWindow.Level(rawValue:NSWindow.Level.floating.rawValue+1)
+        let canvasLevel:NSWindow.Level = isBoard || editorVisible ? .normal : .floating
+        let borderLevel:NSWindow.Level = editorVisible ? .normal : NSWindow.Level(rawValue:NSWindow.Level.floating.rawValue+1)
+        if let canvas = canvas,canvas.level != canvasLevel { canvas.level = canvasLevel }
+        if let border = regionBorder,border.level != borderLevel { border.level = borderLevel }
     }
     @objc func showEditor() {
         guard !recording, !busy, savePanel == nil, selector == nil else { return }
@@ -1537,7 +1539,8 @@ final class App: NSObject, NSApplicationDelegate, NSWindowDelegate, NSPopoverDel
             selectRegion(on: screen) { [weak self] ok in if ok { self?.chooseFileAndStart() } }
         } else {
             if canvas == nil && !openCanvas(on:screen,rect:nil) { return }
-            if isBoard { canvas?.makeKeyAndOrderFront(nil); toolbar?.orderFrontRegardless() }
+            // Reopen a hidden board without raising one already visible.
+            if isBoard,let canvas = canvas,!canvas.isVisible { canvas.makeKeyAndOrderFront(nil); ink?.requestRender() }
             syncCanvasControls()
             chooseFileAndStart()
         }
@@ -1590,22 +1593,21 @@ final class App: NSObject, NSApplicationDelegate, NSWindowDelegate, NSPopoverDel
         var snapshot: [DialogWindow] = []
         for case let w? in windows {
             snapshot.append(DialogWindow(window:w,level:w.level,ignoresMouseEvents:w.ignoresMouseEvents))
-            w.level = .normal
+            if w.level != .normal { w.level = .normal }
             w.ignoresMouseEvents = true
         }
         return snapshot
     }
     private func restoreDrawingWindows(_ snapshot: [DialogWindow]) {
         for entry in snapshot {
-            entry.window.level = entry.level
+            if entry.window.level != entry.level { entry.window.level = entry.level }
             entry.window.ignoresMouseEvents = entry.ignoresMouseEvents
         }
         dialogDepth = max(0,dialogDepth-1)
         if dialogDepth == 0 {
             syncEditorWindowLevels(editorVisible:editorWindow?.window?.isVisible == true)
-            if isBoard,let canvas = canvas,canvas.isVisible {
-                canvas.makeKeyAndOrderFront(nil)
-                if let ink = ink { canvas.makeFirstResponder(ink) }
+            if isBoard,let canvas = canvas,canvas.isKeyWindow,let ink = ink {
+                canvas.makeFirstResponder(ink)
             }
             if toolbar?.isVisible == true { toolbar?.orderFrontRegardless() }
             ink?.updateModifiers(NSEvent.modifierFlags)
@@ -1645,6 +1647,7 @@ final class App: NSObject, NSApplicationDelegate, NSWindowDelegate, NSPopoverDel
             MainActor.assumeIsolated {
                 guard let self = self else { return }
                 let url = response == .OK ? panel.url : nil
+                panel.orderOut(nil)
                 self.savePanel = nil
                 self.restoreDrawingWindows(snapshot)
                 self.recordButton?.title = "Запись"
@@ -1676,6 +1679,15 @@ final class App: NSObject, NSApplicationDelegate, NSWindowDelegate, NSPopoverDel
         if value || recording { finishResize() }
         syncCanvasControls()
     }
+    // AppKit global points have a bottom-left origin; ScreenCaptureKit
+    // display-local crop points have a top-left origin.
+    static func boardCaptureRect(_ board:CGRect,on display:CGRect) -> CGRect? {
+        let visible = board.intersection(display)
+        guard !visible.isNull,!visible.isEmpty,visible.width.isFinite,visible.height.isFinite,
+              visible.width >= 1,visible.height >= 1 else { return nil }
+        return CGRect(x:visible.minX-display.minX,y:display.maxY-visible.maxY,
+                      width:visible.width,height:visible.height)
+    }
     func startRecording(url: URL) async {
         guard !busy, !recording, let screen = selectedScreen, let canvas = canvas else { return }
         guard requestScreenRecordingAccess() else { return }
@@ -1703,28 +1715,28 @@ final class App: NSObject, NSApplicationDelegate, NSWindowDelegate, NSPopoverDel
             }
             closeSettings()
             let content = try await SCShareableContent.excludingDesktopWindows(false,onScreenWindowsOnly: false)
-            let filter: SCContentFilter
             let config = SCStreamConfiguration()
+            // Board mode captures its visible screen rectangle, including
+            // overlapping windows. Do not isolate the board's window ID.
+            let captureScreen = isBoard ? (canvas.screen ?? screen) : screen
+            guard let display = content.displays.first(where: { $0.displayID == displayID(captureScreen) }) else {
+                throw CaptureFailure.message("Монитор отключён.")
+            }
+            let hiddenIDs = [toolbar?.windowNumber ?? -1,regionBorder?.windowNumber ?? -1,editorWindow?.window?.windowNumber ?? -1]
+            let filter = SCContentFilter(display:display,excludingWindows:content.windows.filter { hiddenIDs.contains(Int($0.windowID)) })
+            let crop: CGRect?
+            if isBoard {
+                guard canvas.isVisible,let rect = Self.boardCaptureRect(canvas.frame,on:captureScreen.frame) else {
+                    throw CaptureFailure.message("Холст находится за пределами экрана.")
+                }
+                crop = rect
+            } else { crop = region }
             let source: CGSize
-            if mode.indexOfSelectedItem == 0 {
-                guard let window = content.windows.first(where: { $0.windowID == CGWindowID(canvas.windowNumber) }) else {
-                    throw CaptureFailure.message("Полотно не найдено. Откройте его заново.")
-                }
-                filter = SCContentFilter(desktopIndependentWindow: window)
-                let scale = canvas.backingScaleFactor
-                source = CGSize(width: window.frame.width * scale,height: window.frame.height * scale)
+            if let crop = crop {
+                config.sourceRect = crop
+                source = CGSize(width:crop.width*captureScreen.backingScaleFactor,height:crop.height*captureScreen.backingScaleFactor)
             } else {
-                guard let display = content.displays.first(where: { $0.displayID == displayID(screen) }) else {
-                    throw CaptureFailure.message("Монитор отключён.")
-                }
-                let hiddenIDs = [toolbar?.windowNumber ?? -1,regionBorder?.windowNumber ?? -1,editorWindow?.window?.windowNumber ?? -1]
-                filter = SCContentFilter(display: display, excludingWindows: content.windows.filter { hiddenIDs.contains(Int($0.windowID)) })
-                if let rect = region {
-                    config.sourceRect = rect
-                    source = CGSize(width: rect.width * screen.backingScaleFactor,height: rect.height * screen.backingScaleFactor)
-                } else {
-                    source = CGSize(width: screen.frame.width * screen.backingScaleFactor,height: screen.frame.height * screen.backingScaleFactor)
-                }
+                source = CGSize(width:captureScreen.frame.width*captureScreen.backingScaleFactor,height:captureScreen.frame.height*captureScreen.backingScaleFactor)
             }
             let percent = resolutionPercentages[resolution.indexOfSelectedItem]
             let (w,h) = outputSize(source,percent:percent)
@@ -1817,7 +1829,7 @@ final class App: NSObject, NSApplicationDelegate, NSWindowDelegate, NSPopoverDel
         recorder = nil; recording = false; started = nil
         regionBorderView?.recording = false
         stopItem.title = "Начать запись"; recordButton?.title = "Запись"; updateStatusIcon()
-        setBusy(false); if isBoard { canvas?.makeKeyAndOrderFront(nil) } else { chooseTool(.cursor) }; toolbar?.orderFrontRegardless()
+        setBusy(false); if !isBoard { chooseTool(.cursor) }; toolbar?.orderFrontRegardless()
     }
     func alert(_ error: Error) {
         _ = presentAlert(NSAlert(error:error))
@@ -1900,6 +1912,20 @@ final class App: NSObject, NSApplicationDelegate, NSWindowDelegate, NSPopoverDel
             }
         }
         print("Paper palette control availability tests passed.")
+        let display = CGRect(x:-1920,y:100,width:1920,height:1080)
+        let board = CGRect(x:-1800,y:300,width:800,height:450)
+        guard App.boardCaptureRect(board,on:display) == CGRect(x:120,y:430,width:800,height:450),
+              App.boardCaptureRect(CGRect(x:-2000,y:100,width:200,height:200),on:display) == CGRect(x:0,y:880,width:120,height:200),
+              App.boardCaptureRect(CGRect(x:10,y:100,width:100,height:100),on:display) == nil else {
+            throw CaptureFailure.message("Board capture regression: wrong display crop")
+        }
+        guard app.openCanvas(on:screen,rect:nil),app.canvas?.level == .normal else {
+            throw CaptureFailure.message("Board window regression: must use normal level")
+        }
+        app.syncEditorWindowLevels(editorVisible:true); app.syncEditorWindowLevels(editorVisible:false)
+        guard app.canvas?.level == .normal else { throw CaptureFailure.message("Board window regression: editor changed level") }
+        app.closeCanvas()
+        print("Board capture coordinates and normal window level tests passed.")
     }
     func applicationShouldTerminate(_ sender: NSApplication) -> NSApplication.TerminateReply {
         if editorWindow?.model.exporting == true { return .terminateCancel }

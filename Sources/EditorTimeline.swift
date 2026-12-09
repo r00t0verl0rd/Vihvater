@@ -283,6 +283,25 @@ final class EditorTimeline: NSView {
         } else { NSCursor.arrow.set() }
     }
     override func mouseExited(with event: NSEvent) { NSCursor.arrow.set() }
+    override func menu(for event:NSEvent) -> NSMenu? {
+        let p = convert(event.locationInWindow,from:nil)
+        guard !model.locked,p.x < visibleRect.minX+header,let lane = lane(at:p.y) else { return nil }
+        let menu = NSMenu()
+        let add = NSMenuItem(title:lane.kind == .video ? "Добавить видеодорожку" : "Добавить аудиодорожку",action:#selector(addTrackFromMenu(_:)),keyEquivalent:"")
+        add.target = self; add.tag = lane.kind == .video ? 0 : 1
+        menu.addItem(add)
+        let remove = NSMenuItem(title:"Удалить дорожку",action:#selector(removeTrackFromMenu(_:)),keyEquivalent:"")
+        remove.target = self; remove.tag = lane.index+(lane.kind == .audio ? 100 : 0)
+        menu.addItem(remove)
+        menu.autoenablesItems = false
+        add.isEnabled = model.project.lanes(lane.kind)<24
+        remove.isEnabled = model.project.lanes(lane.kind)>1
+        return menu
+    }
+    @objc private func addTrackFromMenu(_ sender:NSMenuItem) { model.addLane(sender.tag == 0 ? .video : .audio) }
+    @objc private func removeTrackFromMenu(_ sender:NSMenuItem) {
+        model.requestRemoveLane(sender.tag >= 100 ? .audio : .video,sender.tag % 100)
+    }
     override func mouseDown(with event: NSEvent) {
         window?.makeFirstResponder(self)
         let p = convert(event.locationInWindow, from: nil)

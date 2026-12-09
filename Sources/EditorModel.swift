@@ -22,6 +22,8 @@ final class EditorModel: ObservableObject {
     @Published var compression: VideoCompression = VideoCompression(rawValue:UserDefaults.standard.integer(forKey:"compressionMode")) ?? .fast
     @Published var bitrateIndex = UserDefaults.standard.object(forKey:"bitrate") == nil ? 1 : min(4,max(0,UserDefaults.standard.integer(forKey:"bitrate")))
     @Published var showReset = false
+    @Published var showLaneRemoval = false
+    private(set) var pendingLaneRemoval: (kind:EditorKind,lane:Int)?
     @Published var snap = true
     @Published var showGuides = true
     @Published private(set) var sourceSizes: [UUID: CGSize] = [:]
@@ -246,8 +248,34 @@ final class EditorModel: ObservableObject {
     func setSize(_ size: EditorSize) { var next = project; next.size = size; commit(next) }
     func setFPS(_ fps: Int) { var next = project; next.fps = fps; commit(next) }
     func addLane(_ kind: EditorKind) {
+        guard !locked,project.lanes(kind)<24 else { return }
         var next = project
         if kind == .video { next.videoLanes += 1 } else { next.audioLanes += 1 }
+        commit(next)
+    }
+    func requestRemoveLane(_ kind:EditorKind,_ lane:Int) {
+        guard !locked,project.lanes(kind)>1,(0..<project.lanes(kind)).contains(lane) else { return }
+        if project.clips.contains(where:{$0.kind == kind && $0.lane == lane}) {
+            pendingLaneRemoval = (kind,lane)
+            showLaneRemoval = true
+        } else { removeLane(kind,lane) }
+    }
+    var laneRemovalText:String {
+        guard let pending = pendingLaneRemoval else { return "" }
+        let count = project.clips.filter { $0.kind == pending.kind && $0.lane == pending.lane }.count
+        let name = pending.kind == .video ? "Видео" : "Аудио"
+        return "\(name) \(pending.lane+1) · клипов: \(count). Исходные файлы останутся. Действие можно отменить."
+    }
+    func confirmLaneRemoval() {
+        guard let pending = pendingLaneRemoval else { return }
+        pendingLaneRemoval = nil; showLaneRemoval = false
+        removeLane(pending.kind,pending.lane)
+    }
+    func cancelLaneRemoval() { pendingLaneRemoval = nil; showLaneRemoval = false }
+    func removeLane(_ kind:EditorKind,_ lane:Int) {
+        guard !locked else { return }
+        var next = project
+        guard next.removeLane(kind,lane) else { return }
         commit(next)
     }
     func toggleMute(_ kind: EditorKind, _ lane: Int) {
