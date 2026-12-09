@@ -133,7 +133,7 @@ enum EditorEngine {
             instructions.append(instruction)
 
             if let sourceAudio = try await asset.loadTracks(withMediaType: .audio).first {
-                let audioRange = CMTimeRangeGetIntersection(range, try await sourceAudio.load(.timeRange))
+                let audioRange = range.intersection(try await sourceAudio.load(.timeRange))
                 if audioRange.isValid && CMTimeCompare(audioRange.duration, .zero) > 0 {
                     let position = CMTimeAdd(cursor, CMTimeSubtract(audioRange.start, range.start))
                     try original.insertTimeRange(audioRange, of: sourceAudio, at: position)
