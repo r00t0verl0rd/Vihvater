@@ -74,8 +74,7 @@ enum EditorRegression {
         composition.clips.append(boosted)
         let rendered = try await EditorEngine.build(composition,preview:true)
         try check(rendered.video.renderSize == CGSize(width:720,height:1280),"preview dimensions")
-        let tracks = try await rendered.asset.loadTracks(withMediaType:.audio)
-        try check(tracks.count == 2,"audio gain uses synchronized tracks")
+        try check(rendered.audio.inputParameters.count == 2,"audio gain uses synchronized tracks")
         let generator = AVAssetImageGenerator(asset:rendered.asset)
         generator.videoComposition = rendered.video
         let image = try await generator.image(at:EditorEngine.time(0.1))
