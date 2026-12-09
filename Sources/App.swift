@@ -1607,9 +1607,8 @@ final class App: NSObject, NSApplicationDelegate, NSWindowDelegate, NSPopoverDel
                 NSApp.activate(ignoringOtherApps:true)
                 let allowed = CGRequestScreenCaptureAccess()
                 restoreDrawingWindows(snapshot)
-                guard allowed else {
-                    throw CaptureFailure.message("Разрешите запись экрана в настройках macOS и перезапустите Vihvater.")
-                }
+                // macOS owns the permission prompt. Do not show a second modal alert.
+                guard allowed else { return }
             }
             if selectedMic != nil, AVCaptureDevice.authorizationStatus(for:.audio) != .authorized {
                 let snapshot = lowerDrawingWindows()
