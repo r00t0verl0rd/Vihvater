@@ -17,6 +17,32 @@ void VihvaterPCMApplyGain(float *samples,size_t count,float gain) {
     for (size_t i=0;i<count;i++) samples[i]=saturated(samples[i]*gain);
 }
 
+float VihvaterPCMPeak(const float *samples,size_t count) {
+    float peak=0.0f;
+    for(size_t i=0;i<count;i++) {
+        float v=fabsf(samples[i]);
+        if(isfinite(v)) peak=fmaxf(peak,v);
+    }
+    return peak;
+}
+typedef struct { _Atomic(float) peak; } PeakMailbox;
+void *VihvaterPeakCreate(void) {
+    PeakMailbox *m=malloc(sizeof(*m));
+    if(m) atomic_init(&m->peak,-1.0f);
+    return m;
+}
+void VihvaterPeakDestroy(void *meter) { free(meter); }
+void VihvaterPeakPush(void *meter,float peak) {
+    if(!meter || !isfinite(peak) || peak<0) return;
+    PeakMailbox *m=meter;
+    float previous=atomic_load_explicit(&m->peak,memory_order_relaxed);
+    while(previous<peak && !atomic_compare_exchange_weak_explicit(&m->peak,&previous,peak,memory_order_relaxed,memory_order_relaxed)) {}
+}
+float VihvaterPeakTake(void *meter) {
+    if(!meter) return -1.0f;
+    return atomic_exchange_explicit(&((PeakMailbox*)meter)->peak,-1.0f,memory_order_relaxed);
+}
+
 typedef struct {
     double start,end;
     _Atomic(float) gain;

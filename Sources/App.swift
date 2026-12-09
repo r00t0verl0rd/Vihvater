@@ -1,4 +1,5 @@
 import AppKit
+import QuartzCore
 import AVFoundation
 import ScreenCaptureKit
 import CoreGraphics
@@ -22,6 +23,12 @@ final class App: NSObject, NSApplicationDelegate, NSWindowDelegate, NSPopoverDel
     private var micGeneration = 0
     private var previewRequested = false
     private var rawPeak: Double = 0
+    private var micMeterTimer: Timer?
+    private var micMeterTime = 0.0
+    private var micLabelTime = -Double.infinity
+    private var micHoldUntil = 0.0
+    private var micOverloadUntil = 0.0
+    private var micWasOverloaded = false
     private var screenPermissionPending = false
     let mode = NSPopUpButton(), monitor = NSPopUpButton(), microphone = NSPopUpButton()
     let resolution = NSPopUpButton(), fps = NSPopUpButton(), bitrate = NSPopUpButton()
@@ -360,15 +367,60 @@ final class App: NSObject, NSApplicationDelegate, NSWindowDelegate, NSPopoverDel
     @objc func micGainChanged(_ sender: NSSlider) {
         defaults.set(sender.doubleValue,forKey:"micGainDB"); updateMicMeter()
     }
-    private func updateMicMeter() {
+    private func updateMicMeter(force:Bool = true) {
+        let now = ProcessInfo.processInfo.systemUptime
         let gain = AudioGain.linear(micGain.doubleValue)
-        micGainLabel.stringValue = AudioGain.label(gain)
+        if force {
+            let label = AudioGain.label(gain)
+            if micGainLabel.stringValue != label { micGainLabel.stringValue = label }
+            // An explicit slider change should clear the old clip hold.
+            micOverloadUntil = 0
+        }
         let amplified = rawPeak*gain
-        let overloaded = previewRequested && AudioGain.overloaded(amplified)
-        micMeter.doubleValue = AudioGain.meter(amplified)
-        micLevelLabel.stringValue = overloaded ? "⚠ Перегрузка" : (previewRequested ? "Пик " + AudioGain.peakLabel(amplified) : "Пик микрофона")
-        micLevelLabel.textColor = overloaded ? .systemOrange : .secondaryLabelColor
-        micMeter.toolTip = overloaded ? AudioGain.overloadMessage : "Пик микрофона после усиления"
+        if previewRequested && AudioGain.overloaded(amplified) { micOverloadUntil = now+0.35 }
+        let overloaded = previewRequested && now < micOverloadUntil
+        let level = AudioGain.meter(amplified)
+        if force || abs(micMeter.doubleValue-level) >= 0.002 {
+            // No implicit layer animations chasing the latest audio value.
+            CATransaction.begin(); CATransaction.setDisableActions(true)
+            micMeter.doubleValue = level
+            CATransaction.commit()
+        }
+        let changed = overloaded != micWasOverloaded
+        if force || changed || now-micLabelTime >= 0.1 {
+            let label = overloaded ? "⚠ Перегрузка" : (previewRequested ? "Пик "+AudioGain.peakLabel(amplified) : "Пик микрофона")
+            if micLevelLabel.stringValue != label { micLevelLabel.stringValue = label }
+            if force || changed {
+                micLevelLabel.textColor = overloaded ? .systemOrange : .secondaryLabelColor
+                micMeter.toolTip = overloaded ? AudioGain.overloadMessage : "Пик микрофона после усиления"
+            }
+            micWasOverloaded = overloaded; micLabelTime = now
+        }
+    }
+    private func startMicMeter() {
+        micMeterTimer?.invalidate()
+        micMeterTime = ProcessInfo.processInfo.systemUptime
+        let timer = Timer(timeInterval:1.0/60,repeats:true) { [weak self] _ in
+            MainActor.assumeIsolated { self?.tickMicMeter() }
+        }
+        timer.tolerance = 0.003
+        RunLoop.main.add(timer,forMode:.common)
+        micMeterTimer = timer
+    }
+    private func tickMicMeter() {
+        guard previewRequested,let preview = micPreview else { return }
+        let now = ProcessInfo.processInfo.systemUptime
+        let dt = min(0.25,max(0,now-micMeterTime))
+        micMeterTime = now
+        // Fast attack, short peak hold, smooth exponential decay. Polling
+        // continues while the slider is dragged in the common run-loop modes.
+        if let peak = preview.takePeak(),peak >= rawPeak {
+            rawPeak = peak; micHoldUntil = now+0.045
+        } else if now >= micHoldUntil {
+            rawPeak *= exp(-dt/0.18)
+            if rawPeak < 0.00001 { rawPeak = 0 }
+        }
+        updateMicMeter(force:false)
     }
     @objc func toggleMicPreview() {
         if previewRequested { stopMicPreview(); return }
@@ -383,20 +435,18 @@ final class App: NSObject, NSApplicationDelegate, NSWindowDelegate, NSPopoverDel
                 stopMicPreview()
                 alert(CaptureFailure.message("Разрешите доступ к микрофону в настройках macOS.")); return
             }
-            let preview = MicPreview { [weak self] peak in
-                DispatchQueue.main.async {
-                    guard let self = self,self.previewRequested,self.micGeneration == generation else { return }
-                    self.rawPeak = peak; self.updateMicMeter()
-                }
-            }
+            let preview = MicPreview()
             micPreview = preview
+            startMicMeter()
             do { try await preview.start(device:device) }
             catch { if generation == micGeneration { stopMicPreview(); alert(error) } }
         }
     }
     private func stopMicPreview() {
         micGeneration += 1; previewRequested = false
+        micMeterTimer?.invalidate(); micMeterTimer = nil
         micPreview?.stop(); micPreview = nil
+        micHoldUntil = 0; micOverloadUntil = 0
         micCheck.title = "Проверить"; rawPeak = 0; updateMicMeter()
     }
     func popoverDidClose(_ notification: Notification) {

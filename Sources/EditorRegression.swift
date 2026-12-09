@@ -12,6 +12,7 @@ enum EditorRegression {
 
     static func run() async throws {
         try layoutChecks()
+        try meterChecks()
         try check(near(EditorGain.linear(18),7.943282347) && near(EditorGain.linear(0),1) && EditorGain.linear(-60) == 0,"decibel conversion")
         for db in [-60.0,-20,0,6,12,18] {
             let gain = AudioGain.linear(db)
@@ -150,6 +151,20 @@ enum EditorRegression {
         }
         guard reader.status == .completed,!render.routing.failed else { throw reader.error ?? EditorEngine.fail("Editor regression: PCM tap failed") }
         return peak
+    }
+
+    private static func meterChecks() throws {
+        let samples:[Float] = [0,-0.75,0.2,.nan,.infinity]
+        let peak = samples.withUnsafeBufferPointer { VihvaterPCMPeak($0.baseAddress,$0.count) }
+        try check(near(Double(peak),0.75),"PCM peak ignores nonfinite values")
+        guard let meter = VihvaterPeakCreate() else { throw EditorEngine.fail("Editor regression: peak mailbox") }
+        defer { VihvaterPeakDestroy(meter) }
+        try check(VihvaterPeakTake(meter) == -1,"empty peak mailbox")
+        VihvaterPeakPush(meter,0.25); VihvaterPeakPush(meter,0.8); VihvaterPeakPush(meter,0.4)
+        try check(near(Double(VihvaterPeakTake(meter)),0.8),"peak mailbox keeps loudest buffer")
+        try check(VihvaterPeakTake(meter) == -1,"peak read resets mailbox")
+        VihvaterPeakPush(meter,0)
+        try check(VihvaterPeakTake(meter) == 0,"silence is a valid measurement")
     }
 
     private static func layoutChecks() throws {
