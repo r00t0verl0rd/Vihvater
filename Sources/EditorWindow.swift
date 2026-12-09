@@ -11,6 +11,8 @@ final class EditorModel: ObservableObject {
     @Published var selected: UUID?
     @Published var preset: EditorPreset = .hevc
     @Published var mov = false
+    // Keep UI state in Combine so standalone Command Line Tools need no SwiftUI macro plugin.
+    @Published var showReset = false
     @Published private(set) var loading = false
     @Published private(set) var preparing = false
     @Published private(set) var exporting = false
@@ -300,7 +302,6 @@ private struct EditorPlayerView: NSViewRepresentable {
 private struct EditorScreen: View {
     @ObservedObject var model: EditorModel
     let window: () -> NSWindow?
-    @State private var showReset = false
     private let accent = Color(red: 0.35, green: 0.58, blue: 1)
     private let panel = Color(red: 0.125, green: 0.132, blue: 0.155)
     private let clock = Timer.publish(every: 0.2, on: .main, in: .common).autoconnect()
@@ -328,7 +329,7 @@ private struct EditorScreen: View {
                 Button { model.chooseAudio(window: window()) } label: { Label("Аудио", systemImage: "waveform") }
                     .disabled(model.locked)
                 Spacer()
-                tool("Очистить проект", "trash") { showReset = true }
+                tool("Очистить проект", "trash") { model.showReset = true }
                     .disabled(model.locked || model.project.clips.isEmpty && model.project.audio == nil)
                 Picker("Кодек", selection: $model.preset) {
                     ForEach(EditorPreset.allCases) { Text($0.rawValue).tag($0) }
@@ -465,7 +466,7 @@ private struct EditorScreen: View {
             .tint(accent)
             .onReceive(clock) { _ in model.tick() }
             .onDisappear { model.pause() }
-            .confirmationDialog("Очистить монтаж? Исходные файлы останутся.", isPresented: $showReset, titleVisibility: .visible) {
+            .confirmationDialog("Очистить монтаж? Исходные файлы останутся.", isPresented: $model.showReset, titleVisibility: .visible) {
                 Button("Очистить", role: .destructive) { model.clear() }
             }
     }
