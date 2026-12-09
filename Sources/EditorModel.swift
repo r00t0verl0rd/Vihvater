@@ -43,6 +43,9 @@ final class EditorModel: ObservableObject {
     private var previewTask: Task<Void, Never>?
     private var exportTask: Task<Void, Never>?
     private var readyRevision: Int?
+    private var usingFallbackAudio = false
+    private var playbackStarting = false
+    private var playbackToken = 0
     private var audioRouting: EditorAudioRouting?
     private var gainStart: EditorProject?
     private var itemObservation: NSKeyValueObservation?
@@ -50,7 +53,11 @@ final class EditorModel: ObservableObject {
     private var undoStack: [EditorProject] = []
     private var redoStack: [EditorProject] = []
 
-    init(project: EditorProject = EditorProject()) { self.project = project; if codec.requiresMOV { mov = true } }
+    init(project: EditorProject = EditorProject()) {
+        self.project = project; if codec.requiresMOV { mov = true }
+        player.automaticallyWaitsToMinimizeStalling = false
+        if project.hasVideo { rebuild() }
+    }
 
     var clip: EditorClip? { project.clips.first { $0.id == selected } }
     func sourceSize(_ clip: EditorClip) -> CGSize? { sourceSizes[clip.id] ?? clip.sourceSize }
@@ -64,7 +71,8 @@ final class EditorModel: ObservableObject {
     }
     static func sizeLabel(_ size: CGSize) -> String { "\(Int(size.width.rounded())) × \(Int(size.height.rounded()))" }
     var locked: Bool { loading || exporting }
-    var canPlay: Bool { !loading && !preparing && readyRevision == revision && project.hasVideo }
+    var canPlay: Bool { !locked && !preparing && readyRevision == revision && project.hasVideo && player.currentItem?.status == .readyToPlay }
+    var canTogglePlayback: Bool { !locked && project.hasVideo }
     func select(_ id: UUID?) { if selected != id { gainEditing(false); selected = id } }
 
     private func remember(_ value: EditorProject) {
@@ -90,7 +98,14 @@ final class EditorModel: ObservableObject {
     }
     private func applyLiveMix() {
         guard let route = audioRouting,readyRevision == revision else { return }
-        route.update(project)
+        if usingFallbackAudio { player.currentItem?.audioMix = route.fallbackMix(project) }
+        else { route.update(project) }
+    }
+    private func recoverPreviewAudio() {
+        guard !usingFallbackAudio,let route = audioRouting,let item = player.currentItem else { return }
+        usingFallbackAudio = true
+        item.audioMix = route.fallbackMix(project)
+        message = "Предпросмотр: PCM недоступен. Звук воспроизводится без усиления выше 0 дБ; экспорт не изменён."
     }
     private func refreshAfterChange(_ old:EditorProject) {
         var normalized = old
@@ -331,6 +346,7 @@ final class EditorModel: ObservableObject {
         position = min(position, project.duration)
         readyRevision = nil
         audioRouting = nil
+        usingFallbackAudio = false
         itemObservation?.invalidate(); itemObservation = nil
         guard project.hasVideo else {
             sourceSizes = [:]
@@ -359,9 +375,10 @@ final class EditorModel: ObservableObject {
                             self.readyRevision = generation
                             self.preparing = false
                             self.applyLiveMix()
-                            self.seek(self.position)
+                            if self.playing { self.beginPlayback() }
+                            else { self.seek(self.position) }
                         case .failed:
-                            self.readyRevision = nil; self.preparing = false
+                            self.readyRevision = nil; self.preparing = false; self.pause()
                             self.message = current.error?.localizedDescription ?? "Не удалось подготовить видео."
                         default: break
                         }
@@ -369,17 +386,47 @@ final class EditorModel: ObservableObject {
                 }
             } catch {
                 guard !Task.isCancelled, let self = self, self.revision == generation else { return }
-                self.preparing = false; self.player.replaceCurrentItem(with: nil); self.message = error.localizedDescription
+                self.preparing = false; self.pause(); self.player.replaceCurrentItem(with: nil); self.message = error.localizedDescription
             }
         }
     }
-    func pause() { player.pause(); if playing { playing = false } }
+    func pause() {
+        playbackToken += 1; playbackStarting = false
+        player.pause()
+        if playing { playing = false }
+    }
     func togglePlayback() {
-        guard !exporting, canPlay else { return }
-        if playing { pause() }
-        else {
-            if position >= project.duration - 0.05 { seek(0) }
-            player.play(); playing = true
+        guard canTogglePlayback else { return }
+        if playing { pause(); return }
+        if !canPlay {
+            if !preparing { rebuild() }
+            // Queue Play while AVFoundation is preparing; another click cancels.
+            playing = true
+            return
+        }
+        playing = true; beginPlayback()
+    }
+    private func beginPlayback() {
+        guard playing,canPlay,let item = player.currentItem else { return }
+        if audioRouting?.failed == true { recoverPreviewAudio() }
+        if position >= project.duration-0.015 { position = 0 }
+        playbackToken += 1
+        let token = playbackToken
+        playbackStarting = true
+        player.pause()
+        item.cancelPendingSeeks()
+        let target = min(position,max(0,project.duration-1.0/Double(project.fps)))
+        player.seek(to:EditorEngine.time(target),toleranceBefore:.zero,toleranceAfter:.zero) { [weak self] finished in
+            DispatchQueue.main.async {
+                guard let self = self,self.playbackToken == token,self.playing else { return }
+                self.playbackStarting = false
+                guard finished,self.canPlay else {
+                    self.pause()
+                    self.message = "Не удалось перейти к кадру. Нажмите Play ещё раз."
+                    return
+                }
+                self.player.playImmediately(atRate:1)
+            }
         }
     }
     func seek(_ value: Double, precise: Bool = true) {
@@ -396,8 +443,11 @@ final class EditorModel: ObservableObject {
         player.seek(to: EditorEngine.time(actual), toleranceBefore: tolerance, toleranceAfter: tolerance)
     }
     func tick() {
-        guard playing else { return }
-        if audioRouting?.failed == true { message = "Не удалось обработать PCM звука."; pause(); return }
+        guard playing,!preparing,!playbackStarting else { return }
+        if audioRouting?.failed == true && !usingFallbackAudio {
+            recoverPreviewAudio()
+            player.playImmediately(atRate:1)
+        }
         let t = CMTimeGetSeconds(player.currentTime())
         if t.isFinite {
             let next = min(project.duration, max(0, t))
@@ -405,7 +455,7 @@ final class EditorModel: ObservableObject {
         }
         if let item = player.currentItem, item.status == .failed {
             message = item.error?.localizedDescription ?? "Не удалось воспроизвести видео."; pause()
-        } else if position >= project.duration - 0.015 || (player.rate == 0 && player.timeControlStatus == .paused && position >= project.duration - 1.0/Double(project.fps)) {
+        } else if position >= project.duration - 0.015 || (player.rate == 0 && player.timeControlStatus == .paused && position > 0 && position >= project.duration - 1.0/Double(project.fps)) {
             position = project.duration; pause()
         }
     }

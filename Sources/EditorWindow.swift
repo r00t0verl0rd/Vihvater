@@ -268,7 +268,8 @@ private struct EditorScreen: View {
                 if !compact { tool("Предыдущий кадр","backward.frame.fill") { model.pause(); model.seek(model.position-1/Double(model.project.fps)) } }
                 Button { model.togglePlayback() } label: {
                     Image(systemName:model.playing ? "pause.fill":"play.fill").frame(width:32,height:24)
-                }.buttonStyle(.borderedProminent).tint(accent).disabled(!model.canPlay)
+                }.buttonStyle(.borderedProminent).tint(accent).disabled(!model.canTogglePlayback)
+                    .help(model.preparing ? "Воспроизвести после подготовки" : (model.playing ? "Пауза" : "Воспроизвести"))
                 if !compact { tool("Следующий кадр","forward.frame.fill") { model.pause(); model.seek(model.position+1/Double(model.project.fps)) } }
                 tool("К концу","forward.end.fill") { model.pause(); model.seek(model.project.duration) }
                 Spacer()

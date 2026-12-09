@@ -51,6 +51,8 @@ typedef struct {
     size_t count;
     AudioStreamBasicDescription format;
     atomic_int failed;
+    double nextTime;
+    int hasNextTime;
     GainSegment segments[];
 } GainState;
 
@@ -64,13 +66,20 @@ static void tapInit(MTAudioProcessingTapRef tap,void *info,void **out) {
 static void tapFinalize(MTAudioProcessingTapRef tap) { free(state(tap)); }
 static void tapPrepare(MTAudioProcessingTapRef tap,CMItemCount maxFrames,const AudioStreamBasicDescription *format) {
     (void)maxFrames;
-    state(tap)->format=*format;
+    GainState *s=state(tap);
+    s->format=*format;
+    s->hasNextTime=0;
+    atomic_store_explicit(&s->failed,0,memory_order_relaxed);
 }
-static void tapUnprepare(MTAudioProcessingTapRef tap) { (void)tap; }
+static void tapUnprepare(MTAudioProcessingTapRef tap) { state(tap)->hasNextTime=0; }
 static int supported(const AudioStreamBasicDescription *f) {
     if (f->mFormatID != kAudioFormatLinearPCM ||
         (f->mFormatFlags & kAudioFormatFlagIsBigEndian) ||
-        !(f->mFormatFlags & kAudioFormatFlagIsPacked)) return 0;
+        !f->mChannelsPerFrame || !isfinite(f->mSampleRate) || f->mSampleRate<=0) return 0;
+    UInt32 channels=(f->mFormatFlags & kAudioFormatFlagIsNonInterleaved)?1:f->mChannelsPerFrame;
+    // Some realtime Float32 formats omit the packed flag. Verify actual
+    // frame layout rather than rejecting them solely on that flag.
+    if(f->mBytesPerFrame != channels*(f->mBitsPerChannel/8)) return 0;
     if (f->mFormatFlags & kAudioFormatFlagIsFloat)
         return f->mBitsPerChannel==32 || f->mBitsPerChannel==64;
     return (f->mFormatFlags & kAudioFormatFlagIsSignedInteger) &&
@@ -110,17 +119,30 @@ static void silence(AudioBufferList *buffers) {
 static void tapProcess(MTAudioProcessingTapRef tap,CMItemCount requested,
                        MTAudioProcessingTapFlags flags,AudioBufferList *buffers,
                        CMItemCount *frames,MTAudioProcessingTapFlags *outFlags) {
-    (void)flags;
     GainState *s=state(tap);
+    if(flags & kMTAudioProcessingTapFlag_StartOfStream) s->hasNextTime=0;
     CMTimeRange range=kCMTimeRangeInvalid;
     OSStatus status=MTAudioProcessingTapGetSourceAudio(tap,requested,buffers,outFlags,&range,frames);
-    if(status!=noErr) { atomic_store_explicit(&s->failed,1,memory_order_relaxed); *frames=0; return; }
+    if(status!=noErr) {
+        // A seek/teardown may interrupt GetSourceAudio. Do not permanently
+        // poison the next playback on a transient pull failure.
+        if(!(flags & kMTAudioProcessingTapFlag_StartOfStream)) atomic_store_explicit(&s->failed,1,memory_order_relaxed);
+        *frames=0; return;
+    }
     if(*frames<=0) return;
-    double start=CMTimeGetSeconds(range.start),duration=CMTimeGetSeconds(range.duration);
-    double step=duration/(double)*frames;
-    if(!supported(&s->format) || !isfinite(start) || !isfinite(step) || step<=0) {
+    if(!supported(&s->format)) {
         atomic_store_explicit(&s->failed,1,memory_order_relaxed); silence(buffers); return;
     }
+    double start=CMTimeGetSeconds(range.start),duration=CMTimeGetSeconds(range.duration);
+    double step=duration/(double)*frames;
+    if(!isfinite(step) || step<=0) step=1.0/s->format.mSampleRate;
+    if(!isfinite(start)) {
+        if(s->hasNextTime) start=s->nextTime;
+        else if(s->count==1) start=s->segments[0].start;
+        else { silence(buffers); return; }
+    }
+    s->nextTime=start+step*(double)*frames;
+    s->hasNextTime=1;
     // Time ranges supplied by the tap are in composition time. Select the
     // segment at each boundary, including buffers spanning two edited clips.
     size_t lo=0,hi=s->count;

@@ -99,6 +99,7 @@ enum EditorRegression {
         var quietClip = try await EditorEngine.clip(quiet,kind:.audio)
         quietClip.start = boosted.start; quietClip.end = boosted.end; quietClip.volume = boosted.volume
         composition.clips[1] = quietClip
+        try await playbackChecks(composition)
         var edited = composition
         var firstSound = quietClip; firstSound.end = firstSound.start+0.2; firstSound.volume = 1
         var secondSound = quietClip; secondSound.id = UUID(); secondSound.offset = 0.2; secondSound.start += 0.2
@@ -121,6 +122,38 @@ enum EditorRegression {
         let peak = exportedWave.peak(from:0.05,to:0.3)
         try check(peak > 0.20 && peak < 0.8,"exported quiet tone amplified without clipping")
         print("Editor timeline, model, waveform, geometry, export and AVFoundation regression tests passed.")
+    }
+
+    private static func playbackChecks(_ project:EditorProject) async throws {
+        let model = EditorModel(project:project)
+        defer { model.pause() }
+        model.togglePlayback() // Play before the item is ready must be queued.
+        try check(model.playing,"Play accepted while preview prepares")
+        try await waitForPlayback(model)
+        model.pause()
+        try check(!model.playing,"pause")
+        model.seek(project.duration)
+        model.togglePlayback()
+        try await waitForPlayback(model)
+        model.pause()
+        try check(!model.playing,"pause after replay")
+        model.select(project.clips[1].id); model.setGainDB(0)
+        model.seek(0)
+        model.togglePlayback()
+        try await waitForPlayback(model)
+    }
+
+    private static func waitForPlayback(_ model:EditorModel) async throws {
+        let deadline = ProcessInfo.processInfo.systemUptime+12
+        while ProcessInfo.processInfo.systemUptime < deadline {
+            try await Task.sleep(nanoseconds:20_000_000)
+            model.tick()
+            let actual = CMTimeGetSeconds(model.player.currentTime())
+            if model.canPlay,actual.isFinite,actual >= 0.06,actual < model.project.duration-0.02,
+               model.player.rate > 0 { return }
+            if !model.playing { throw EditorEngine.fail("Editor regression: playback stopped — "+model.message) }
+        }
+        throw EditorEngine.fail("Editor regression: Play did not advance — "+model.message)
     }
 
     private static func pcmPeak(_ render:EditorRender,from start:Double,to end:Double) async throws -> Float {

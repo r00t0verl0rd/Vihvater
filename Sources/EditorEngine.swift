@@ -164,7 +164,7 @@ struct EditorAudioRouting {
     struct Route {
         let tap: MTAudioProcessingTap
         let track: CMPersistentTrackID
-        let ids: [UUID]
+        let segments: [EditorAudioSegment]
     }
     let routes: [Route]
     let mix: AVMutableAudioMix
@@ -188,7 +188,7 @@ struct EditorAudioRouting {
             parameter.trackID = route.track
             parameter.audioTapProcessor = tap
             inputs.append(parameter)
-            routes.append(Route(tap:tap,track:route.track,ids:segments.map(\.id)))
+            routes.append(Route(tap:tap,track:route.track,segments:segments))
         }
         let mix = AVMutableAudioMix(); mix.inputParameters = inputs
         self.mix = mix; self.routes = routes
@@ -198,13 +198,30 @@ struct EditorAudioRouting {
         let clips = Dictionary(uniqueKeysWithValues:project.clips.map { ($0.id,$0) })
         for route in routes {
             let pointer = Unmanaged.passUnretained(route.tap).toOpaque()
-            for (index,id) in route.ids.enumerated() {
+            for (index,segment) in route.segments.enumerated() {
                 let gain:Float
-                if let clip = clips[id],!project.muted(clip.kind,clip.lane) { gain = Float(clip.volume) }
+                if let clip = clips[segment.id],!project.muted(clip.kind,clip.lane) { gain = Float(clip.volume) }
                 else { gain = 0 }
                 VihvaterGainTapSet(pointer,index,gain)
             }
         }
+    }
+    // Emergency preview only: maintain playback if the device's PCM format
+    // cannot be processed by the tap. AVAudioMix can attenuate, but not boost.
+    func fallbackMix(_ project:EditorProject) -> AVMutableAudioMix {
+        let clips = Dictionary(uniqueKeysWithValues:project.clips.map { ($0.id,$0) })
+        let mix = AVMutableAudioMix()
+        mix.inputParameters = routes.map { route in
+            let parameter = AVMutableAudioMixInputParameters()
+            parameter.trackID = route.track
+            for segment in route.segments {
+                guard let clip = clips[segment.id] else { continue }
+                let volume = project.muted(clip.kind,clip.lane) ? 0 : min(1,clip.volume)
+                parameter.setVolume(Float(volume),at:segment.range.start)
+            }
+            return parameter
+        }
+        return mix
     }
     var failed:Bool {
         routes.contains { VihvaterGainTapFailed(Unmanaged.passUnretained($0.tap).toOpaque()) != 0 }
