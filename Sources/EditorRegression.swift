@@ -11,6 +11,7 @@ enum EditorRegression {
     private static func near(_ a: Double,_ b: Double) -> Bool { abs(a-b)<0.0001 }
 
     static func run() async throws {
+        try layoutChecks()
         try check(near(EditorGain.linear(EditorGain.maximum),2) && near(EditorGain.linear(0),1) && EditorGain.linear(-60) == 0,"decibel conversion")
         let url = URL(fileURLWithPath:"/tmp/vihvater-editor-test.mov")
         let first = EditorClip(url:url,duration:12,kind:.video,offset:2,start:2,end:6)
@@ -89,6 +90,34 @@ enum EditorRegression {
         let exportedClip = try await EditorEngine.clip(exported)
         try check(exportedClip.sourceWidth == 1080 && exportedClip.sourceHeight == 1920,"export dimensions")
         print("Editor timeline, model, waveform, geometry, export and AVFoundation regression tests passed.")
+    }
+
+    private static func layoutChecks() throws {
+        let layout = EditorWorkspaceLayout(defaults:nil)
+        for size in [CGSize(width:666,height:360),CGSize(width:1200,height:700),CGSize(width:2400,height:1200),CGSize(width:80,height:70)] {
+            for fraction in [CGFloat(0),0.25,0.5,0.75,1] {
+                let g = EditorWorkspaceGeometry(size:size,inspectorFraction:fraction,timelineFraction:fraction)
+                try check(g.previewWidth >= 0 && g.inspectorWidth >= 0 && g.previewHeight >= 0 && g.timelineHeight >= 0,"nonnegative panels")
+                try check(near(Double(g.previewWidth+g.inspectorWidth+EditorWorkspaceGeometry.divider),Double(size.width)),"horizontal layout fills workspace")
+                try check(near(Double(g.previewHeight+g.timelineHeight+EditorWorkspaceGeometry.divider),Double(size.height)),"vertical layout fills workspace")
+                if size.width >= 562 { try check(g.previewWidth >= 320 && g.inspectorWidth >= 232,"horizontal minima") }
+                if size.height >= 308 { try check(g.previewHeight >= 170 && g.timelineHeight >= 128,"vertical minima") }
+            }
+        }
+        let size = CGSize(width:1200,height:700)
+        let original = layout.geometry(size)
+        layout.resizeInspector(by:-100,in:size); layout.resizeTimeline(by:-80,in:size)
+        let resized = layout.geometry(size)
+        try check(near(Double(resized.inspectorWidth-original.inspectorWidth),100),"horizontal drag")
+        try check(near(Double(resized.timelineHeight-original.timelineHeight),80),"vertical drag")
+        layout.resizeInspector(by:-10000,in:size); layout.resizeTimeline(by:-10000,in:size)
+        let maxed = layout.geometry(size)
+        try check(near(Double(maxed.previewWidth),320) && near(Double(maxed.previewHeight),170),"drag clamp maximum")
+        layout.resizeInspector(by:10000,in:size); layout.resizeTimeline(by:10000,in:size)
+        let minned = layout.geometry(size)
+        try check(near(Double(minned.inspectorWidth),232) && near(Double(minned.timelineHeight),128),"drag clamp minimum")
+        layout.resetInspector(); layout.resetTimeline()
+        try check(near(Double(layout.geometry(size).inspectorWidth),Double(original.inspectorWidth)) && near(Double(layout.geometry(size).timelineHeight),Double(original.timelineHeight)),"reset splits")
     }
 
     private static func makeTone(_ url: URL) throws {

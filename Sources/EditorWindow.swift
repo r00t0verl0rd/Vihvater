@@ -50,6 +50,7 @@ private struct EditorFrameDiagram: View {
 @MainActor
 private struct EditorScreen: View {
     @ObservedObject var model: EditorModel
+    @ObservedObject var workspace: EditorWorkspaceLayout
     let window: () -> NSWindow?
     private let accent = Color(red: 0.39, green: 0.58, blue: 1)
     private let panel = Color(red: 0.125, green: 0.132, blue: 0.155)
@@ -59,7 +60,7 @@ private struct EditorScreen: View {
         return String(format: "%02d:%02d.%02d",n/6000,(n/100)%60,n%100)
     }
     private func cloud<Content: View>(@ViewBuilder _ content: () -> Content) -> some View {
-        content().padding(12)
+        content().frame(maxWidth:.infinity,maxHeight:.infinity).padding(12)
             .background(panel,in:RoundedRectangle(cornerRadius:16))
             .overlay(RoundedRectangle(cornerRadius:16).strokeBorder(.white.opacity(0.06)))
     }
@@ -103,7 +104,7 @@ private struct EditorScreen: View {
         ScrollView {
             VStack(alignment:.leading,spacing:14) {
                 heading("ПРОЕКТ")
-                Text(model.canvasLabel).font(.system(size:16,weight:.semibold,design:.monospaced))
+                Text(model.canvasLabel).font(.system(size:16,weight:.semibold,design:.monospaced)).lineLimit(1).minimumScaleFactor(0.7)
                 Picker("Разрешение",selection:Binding(get:{model.project.size},set:{model.setSize($0)})) {
                     ForEach(EditorSize.allCases) { Text($0.rawValue).tag($0) }
                 }.labelsHidden()
@@ -204,11 +205,11 @@ private struct EditorScreen: View {
             }.controlSize(.small)
         }
     }
-    private var preview: some View {
+    private func preview(compact:Bool) -> some View {
         VStack(spacing:8) {
             HStack {
                 heading("ХОЛСТ")
-                Text(model.canvasLabel).font(.system(size:12,weight:.medium,design:.monospaced))
+                Text(model.canvasLabel).font(.system(size:12,weight:.medium,design:.monospaced)).lineLimit(1).minimumScaleFactor(0.7)
                 Spacer()
                 Toggle(isOn:$model.showGuides) { Label("Границы",systemImage:"viewfinder") }.toggleStyle(.button).controlSize(.small).help("Показать границы видеослоёв; не влияет на экспорт")
             }
@@ -244,10 +245,14 @@ private struct EditorScreen: View {
                             .position(x:geo.size.width/2,y:geo.size.height/2)
                     }
                 } else {
-                    VStack(spacing:14) {
-                        Image(systemName:"film.stack").font(.system(size:38,weight:.ultraLight)).foregroundStyle(.secondary)
-                        Text("Начни с первого видео").font(.headline)
-                        Text("Перетащи файл из Finder на дорожку или открой импорт.").font(.caption).foregroundStyle(.secondary)
+                    ViewThatFits(in:.vertical) {
+                        VStack(spacing:10) {
+                            Image(systemName:"film.stack").font(.system(size:34,weight:.ultraLight)).foregroundStyle(.secondary)
+                            Text("Начни с первого видео").font(.headline)
+                            Text("Перетащи файл из Finder на дорожку или открой импорт.").font(.caption).foregroundStyle(.secondary).multilineTextAlignment(.center)
+                            Button { model.chooseMedia(window:window(),kind:.video) } label: { Label("Добавить видео",systemImage:"plus") }
+                                .buttonStyle(.borderedProminent).tint(accent)
+                        }.padding(8).fixedSize(horizontal:false,vertical:true)
                         Button { model.chooseMedia(window:window(),kind:.video) } label: { Label("Добавить видео",systemImage:"plus") }
                             .buttonStyle(.borderedProminent).tint(accent)
                     }
@@ -257,24 +262,24 @@ private struct EditorScreen: View {
                         .frame(maxWidth:.infinity,maxHeight:.infinity,alignment:.topTrailing).padding(10)
                 }
             }.frame(maxWidth:.infinity,maxHeight:.infinity)
-            HStack(spacing:14) {
+            HStack(spacing:compact ? 3 : 12) {
                 Text(stamp(model.position)).font(.system(size:12,weight:.medium,design:.monospaced))
                 Spacer()
                 tool("К началу","backward.end.fill") { model.pause(); model.seek(0) }
-                tool("Предыдущий кадр","backward.frame.fill") { model.pause(); model.seek(model.position-1/Double(model.project.fps)) }
+                if !compact { tool("Предыдущий кадр","backward.frame.fill") { model.pause(); model.seek(model.position-1/Double(model.project.fps)) } }
                 Button { model.togglePlayback() } label: {
                     Image(systemName:model.playing ? "pause.fill":"play.fill").frame(width:32,height:24)
                 }.buttonStyle(.borderedProminent).tint(accent).disabled(!model.canPlay)
-                tool("Следующий кадр","forward.frame.fill") { model.pause(); model.seek(model.position+1/Double(model.project.fps)) }
+                if !compact { tool("Следующий кадр","forward.frame.fill") { model.pause(); model.seek(model.position+1/Double(model.project.fps)) } }
                 tool("К концу","forward.end.fill") { model.pause(); model.seek(model.project.duration) }
                 Spacer()
                 Text(stamp(model.project.duration)).font(.system(size:12,design:.monospaced)).foregroundStyle(.secondary)
             }
         }
     }
-    private var timelineToolbar: some View {
+    private func timelineToolbar(width:CGFloat) -> some View {
         HStack(spacing:9) {
-            heading("ТАЙМЛАЙН")
+            if width >= 680 { heading("ТАЙМЛАЙН") }
             Menu {
                 Button("Импорт видео") { model.chooseMedia(window:window(),kind:.video) }
                 Button("Импорт аудио") { model.chooseMedia(window:window(),kind:.audio) }
@@ -287,27 +292,39 @@ private struct EditorScreen: View {
             Toggle(isOn:$model.snap) { Image(systemName:"magnet") }.toggleStyle(.button).help("Привязка клипов к границам и курсору")
             Spacer()
             Image(systemName:"minus.magnifyingglass").foregroundStyle(.secondary)
-            Slider(value:Binding(get:{log10(model.zoom)},set:{model.zoom = pow(10,$0)}),in:log10(0.005)...log10(360)).frame(width:110)
+            Slider(value:Binding(get:{log10(model.zoom)},set:{model.zoom = pow(10,$0)}),in:log10(0.005)...log10(360)).frame(width:width < 680 ? 76 : 110)
             Text(String(format:model.zoom < 1 ? "%.2f px/s" : "%.0f px/s",model.zoom)).font(.caption2).monospacedDigit().foregroundStyle(.secondary)
             Image(systemName:"plus.magnifyingglass").foregroundStyle(.secondary)
-            tool("Показать весь монтаж","arrow.left.and.right") { model.fitTimeline(width:Double(window()?.contentView?.bounds.width ?? 1000)-44) }
+            tool("Показать весь монтаж","arrow.left.and.right") { model.fitTimeline(width:Double(width)) }
         }.controlSize(.small)
     }
     var body: some View {
         VStack(spacing:10) {
             toolbar.padding(.horizontal,4)
-            HSplitView {
-                cloud { preview }.frame(minWidth:450,maxWidth:.infinity,maxHeight:.infinity)
-                cloud { inspector }.frame(minWidth:240,idealWidth:260,maxWidth:340,maxHeight:.infinity)
-            }.frame(minHeight:220,maxHeight:.infinity)
-            cloud {
-                VStack(spacing:7) {
-                    timelineToolbar
-                    EditorTimelineView(model:model)
-                        .frame(minHeight:190,idealHeight:310,maxHeight:390)
-                        .clipShape(RoundedRectangle(cornerRadius:9))
-                }
-            }
+            GeometryReader { geo in
+                let g = workspace.geometry(geo.size)
+                VStack(spacing:0) {
+                    HStack(spacing:0) {
+                        cloud { preview(compact:g.previewWidth < 440) }
+                            .frame(width:g.previewWidth,height:g.previewHeight).clipped()
+                        EditorDivider(vertical:true,onDelta:{workspace.resizeInspector(by:$0,in:geo.size)},onFinish:{workspace.save()},onReset:{workspace.resetInspector()})
+                            .frame(width:EditorWorkspaceGeometry.divider,height:g.previewHeight)
+                        cloud { inspector }
+                            .frame(width:g.inspectorWidth,height:g.previewHeight).clipped()
+                    }
+                    EditorDivider(vertical:false,onDelta:{workspace.resizeTimeline(by:$0,in:geo.size)},onFinish:{workspace.save()},onReset:{workspace.resetTimeline()})
+                        .frame(width:geo.size.width,height:EditorWorkspaceGeometry.divider)
+                    cloud {
+                        VStack(spacing:7) {
+                            timelineToolbar(width:max(0,geo.size.width-24))
+                            EditorTimelineView(model:model)
+                                .frame(maxWidth:.infinity,maxHeight:.infinity)
+                                .clipShape(RoundedRectangle(cornerRadius:9))
+                        }
+                    }.frame(width:geo.size.width,height:g.timelineHeight).clipped()
+                }.frame(width:geo.size.width,height:geo.size.height,alignment:.topLeading)
+                    .transaction { $0.animation = nil }
+            }.frame(maxWidth:.infinity,maxHeight:.infinity)
             if model.exporting || !model.message.isEmpty {
                 HStack(spacing:8) {
                     if model.exporting { ProgressView().controlSize(.small) }
@@ -339,9 +356,12 @@ private final class EditorKeyWindow: NSWindow {
 @MainActor
 final class EditorWindow: NSWindowController, NSWindowDelegate {
     let model = EditorModel()
+    let workspace = EditorWorkspaceLayout()
     var didClose:(()->Void)?
     init() {
-        let w = EditorKeyWindow(contentRect:NSRect(x:0,y:0,width:1240,height:840),
+        let visible = NSScreen.main?.visibleFrame.size ?? CGSize(width:1440,height:900)
+        let initial = CGSize(width:min(1240,max(690,visible.width-48)),height:min(840,max(460,visible.height-64)))
+        let w = EditorKeyWindow(contentRect:NSRect(origin:.zero,size:initial),
                          styleMask:[.titled,.closable,.resizable],backing:.buffered,defer:false)
         super.init(window:w)
         w.title = "Видеоредактор"
@@ -349,10 +369,10 @@ final class EditorWindow: NSWindowController, NSWindowDelegate {
         w.titlebarAppearsTransparent = true
         w.appearance = NSAppearance(named:.darkAqua)
         w.backgroundColor = NSColor(srgbRed:0.077,green:0.083,blue:0.1,alpha:1)
-        w.minSize = NSSize(width:840,height:600)
+        w.contentMinSize = NSSize(width:690,height:460)
         w.isReleasedWhenClosed = false
         w.delegate = self
-        w.contentView = NSHostingView(rootView:EditorScreen(model:model,window:{[weak w] in w}))
+        w.contentView = NSHostingView(rootView:EditorScreen(model:model,workspace:workspace,window:{[weak w] in w}))
         w.shortcut = { [weak self,weak w] event in
             guard let self = self, let key = event.charactersIgnoringModifiers?.lowercased() else { return false }
             switch key {
@@ -366,6 +386,7 @@ final class EditorWindow: NSWindowController, NSWindowDelegate {
             return true
         }
         w.center()
+        _ = w.setFrameAutosaveName("VihvaterEditorWindow")
     }
     required init?(coder:NSCoder) { fatalError("EditorWindow is created programmatically") }
     func windowShouldClose(_ sender:NSWindow)->Bool { !model.exporting && !model.loading }
