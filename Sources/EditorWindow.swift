@@ -42,12 +42,11 @@ private struct EditorScreen: View {
     private func heading(_ title:String) -> some View {
         Text(title).font(.system(size:10,weight:.semibold)).tracking(1).foregroundStyle(.secondary)
     }
-    private func control(_ title: String, _ value: String, _ range: ClosedRange<Double>, _ get: @escaping () -> Double,
-                         _ set: @escaping (Double)->Void) -> some View {
+    private func control(_ title: String, _ value: String, _ range: ClosedRange<Double>, _ binding: Binding<Double>) -> some View {
         VStack(alignment:.leading,spacing:4) {
             HStack { Text(title); Spacer(); Text(value).monospacedDigit().foregroundStyle(.secondary) }
                 .font(.system(size:12))
-            Slider(value:Binding(get:get,set:set),in:range)
+            Slider(value:binding,in:range)
                 .controlSize(.small)
         }
     }
@@ -114,7 +113,7 @@ private struct EditorScreen: View {
             HStack { Text("На шкале"); Spacer(); Text(stamp(clip.offset)).monospacedDigit() }.font(.caption)
             HStack { Text("Длительность"); Spacer(); Text(stamp(clip.length)).monospacedDigit() }.font(.caption)
             control("Громкость", "\(Int(clip.volume*100))%", 0...2,
-                    { model.clip?.volume ?? clip.volume }, { v in model.changeSelected { $0.volume = v } })
+                    Binding(get: { model.clip?.volume ?? clip.volume }, set: { v in model.changeSelected { $0.volume = v } }))
             if clip.volume > 1 {
                 Text("Усиление +\(Int(20*log10(clip.volume))) дБ · возможна перегрузка").font(.caption2).foregroundStyle(.orange)
             }
@@ -127,13 +126,13 @@ private struct EditorScreen: View {
                 Divider()
                 heading("КАДР")
                 control("Масштаб","\(Int(clip.scale*100))%",0.1...4,
-                        {model.clip?.scale ?? clip.scale},{v in model.changeSelected{$0.scale=v}})
+                        Binding(get: {model.clip?.scale ?? clip.scale}, set: {v in model.changeSelected{$0.scale=v}}))
                 control("Прозрачность","\(Int(clip.opacity*100))%",0...1,
-                        {model.clip?.opacity ?? clip.opacity},{v in model.changeSelected{$0.opacity=v}})
+                        Binding(get: {model.clip?.opacity ?? clip.opacity}, set: {v in model.changeSelected{$0.opacity=v}}))
                 control("X",String(format:"%.0f%%",clip.x*100),-1...1,
-                        {model.clip?.x ?? clip.x},{v in model.changeSelected{$0.x=v}})
+                        Binding(get: {model.clip?.x ?? clip.x}, set: {v in model.changeSelected{$0.x=v}}))
                 control("Y",String(format:"%.0f%%",clip.y*100),-1...1,
-                        {model.clip?.y ?? clip.y},{v in model.changeSelected{$0.y=v}})
+                        Binding(get: {model.clip?.y ?? clip.y}, set: {v in model.changeSelected{$0.y=v}}))
                 Button("Сброс кадра") { model.changeSelected { $0.scale=1; $0.opacity=1; $0.x=0; $0.y=0 } }
                     .controlSize(.small)
             }

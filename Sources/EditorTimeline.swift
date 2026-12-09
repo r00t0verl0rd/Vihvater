@@ -229,7 +229,11 @@ final class EditorTimeline: NSView {
     }
     private func snap(_ value: Double, excluding id: UUID) -> Double {
         guard model.snap else { return value }
-        let points = [0, model.position] + model.project.clips.filter { $0.id != id }.flatMap { [$0.offset,$0.finish] }
+        var points: [Double] = [0.0, model.position]
+        for clip in model.project.clips where clip.id != id {
+            points.append(clip.offset)
+            points.append(clip.finish)
+        }
         if let nearest = points.min(by:{abs($0-value)<abs($1-value)}), abs(nearest-value)*Double(pps) <= 7 {
             snapLine = nearest; return nearest
         }
