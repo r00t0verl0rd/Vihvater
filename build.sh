@@ -4,23 +4,18 @@ cd "$(dirname "$0")"
 [[ "$(uname -s)" == Darwin ]] || { echo "macOS is required" >&2; exit 1; }
 xcode-select -p >/dev/null 2>&1 || { echo "Run xcode-select --install" >&2; exit 1; }
 make_dmg=1
-universal=0
 for arg in "$@"; do
   case "$arg" in
     --app-only) make_dmg=0 ;;
-    --universal) universal=1 ;;
-    *) echo "Usage: bash build.sh [--app-only] [--universal]" >&2; exit 2 ;;
+    *) echo "Usage: bash build.sh [--app-only]" >&2; exit 2 ;;
   esac
 done
-native_arch="$(uname -m)"
-# A translated Terminal on Apple Silicon reports x86_64.
-if [[ "$(/usr/sbin/sysctl -n hw.optional.arm64 2>/dev/null || true)" == 1 ]]; then
-  native_arch=arm64
+# Compile and run all build tools natively, even if Terminal uses Rosetta.
+[[ "$(/usr/sbin/sysctl -n hw.optional.arm64 2>/dev/null || true)" == 1 ]] || { echo "Apple Silicon (arm64) is required." >&2; exit 1; }
+if [[ "$(uname -m)" != arm64 ]]; then
+  exec /usr/bin/arch -arm64 /bin/bash "$0" "$@"
 fi
-case "$native_arch" in arm64|x86_64) ;; *) echo "Unsupported architecture: $native_arch" >&2; exit 1 ;; esac
-archs=("$native_arch")
-if [[ "$universal" == 1 ]]; then archs=(arm64 x86_64); fi
-printf 'Building for: %s\n' "${archs[*]}"
+printf 'Building for: arm64\n'
 if [[ -e Vihvater.app || -L Vihvater.app ]]; then
   [[ ! -L Vihvater.app && -d Vihvater.app && "$(/usr/libexec/PlistBuddy -c 'Print :CFBundleIdentifier' Vihvater.app/Contents/Info.plist 2>/dev/null)" == local.vihvater.recorder ]] || { echo "Existing Vihvater.app is not our app; move it manually." >&2; exit 1; }
 fi
@@ -60,27 +55,18 @@ swift_flags=(-swift-version 5 -O -whole-module-optimization)
 if [[ "${CI:-}" == true || "${VIHVATER_STRICT:-}" == 1 ]]; then
   swift_flags+=(-warnings-as-errors)
 fi
-for arch in "${archs[@]}"; do
-  xcrun swiftc "${swift_flags[@]}" -sdk "$sdk" \
-    -target "$arch-apple-macos13.0" Sources/*.swift \
-    -framework AppKit -framework ScreenCaptureKit -framework AVFoundation \
-    -framework VideoToolbox -framework CoreMedia -framework CoreVideo -framework AudioToolbox \
-    -framework Metal -framework QuartzCore -framework SwiftUI -framework AVKit \
-    -o "$stage/Vihvater-$arch"
-done
-if [[ "$universal" == 1 ]]; then
-  xcrun lipo -create "$stage/Vihvater-arm64" "$stage/Vihvater-x86_64" -output "$app/Contents/MacOS/Vihvater"
-else
-  mv "$stage/Vihvater-$native_arch" "$app/Contents/MacOS/Vihvater"
+if [[ -n "${VIHVATER_MODULE_CACHE:-}" ]]; then
+  mkdir -p "$VIHVATER_MODULE_CACHE"
+  swift_flags+=(-module-cache-path "$VIHVATER_MODULE_CACHE")
 fi
-# -archs with exactly one file works across Apple lipo implementations.
+xcrun swiftc "${swift_flags[@]}" -sdk "$sdk" \
+  -target arm64-apple-macos13.0 Sources/*.swift \
+  -framework AppKit -framework ScreenCaptureKit -framework AVFoundation \
+  -framework VideoToolbox -framework CoreMedia -framework CoreVideo -framework AudioToolbox \
+  -framework Metal -framework QuartzCore -framework SwiftUI -framework AVKit \
+  -o "$app/Contents/MacOS/Vihvater"
 actual_archs="$(xcrun lipo -archs "$app/Contents/MacOS/Vihvater")"
-for arch in "${archs[@]}"; do
-  case " $actual_archs " in
-    *" $arch "*) ;;
-    *) echo "Missing architecture: $arch (found: $actual_archs)" >&2; exit 1 ;;
-  esac
-done
+[[ "$actual_archs" == arm64 ]] || { echo "Expected arm64, got $actual_archs" >&2; exit 1; }
 printf 'Executable architectures: %s\n' "$actual_archs"
 if [[ "${CI:-}" == true || "${VIHVATER_STRICT:-}" == 1 ]]; then
   xcrun swift -warnings-as-errors Resources/icon.swift "$stage/icon.png"

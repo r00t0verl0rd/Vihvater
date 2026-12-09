@@ -5,31 +5,41 @@ on:
   workflow_dispatch:
 permissions:
   contents: read
+concurrency:
+  group: macos-build-${{ github.ref }}
+  cancel-in-progress: true
 jobs:
   build:
     runs-on: macos-15
     timeout-minutes: 20
     steps:
       - uses: actions/checkout@v4
-      - name: Build universal application and DMG
-        run: bash build.sh --universal
+      - name: Identify native Apple Silicon toolchain
+        id: toolchain
+        run: |
+          test "$(uname -m)" = arm64
+          fingerprint="$( { xcodebuild -version; xcrun swiftc --version; xcrun --sdk macosx --show-sdk-path; xcrun --sdk macosx --show-sdk-version; echo "${ImageVersion:-unknown}"; } | shasum -a 256 | cut -d ' ' -f1)"
+          echo "fingerprint=$fingerprint" >> "$GITHUB_OUTPUT"
+      - name: Restore Swift SDK module cache
+        uses: actions/cache@v4
+        with:
+          path: ${{ runner.temp }}/vihvater-swift-modules
+          key: vihvater-arm64-modules-v1-${{ steps.toolchain.outputs.fingerprint }}
+      - name: Build native ARM64 application and DMG
+        run: VIHVATER_MODULE_CACHE="$RUNNER_TEMP/vihvater-swift-modules" bash build.sh
       - name: Ink geometry and Metal regression tests
         run: Vihvater.app/Contents/MacOS/Vihvater --test-ink
       - name: Pen settings target/action regression test
         run: Vihvater.app/Contents/MacOS/Vihvater --test-pen-ui
-      - name: Verify executable architectures and signature
+      - name: Verify native executable and signature
         run: |
           archs="$(xcrun lipo -archs Vihvater.app/Contents/MacOS/Vihvater)"
-          for arch in arm64 x86_64; do
-            case " $archs " in
-              *" $arch "*) ;;
-              *) echo "Missing architecture: $arch"; exit 1 ;;
-            esac
-          done
+          test "$archs" = arm64
           codesign --verify --strict --verbose=2 Vihvater.app
           hdiutil verify Vihvater.dmg
       - uses: actions/upload-artifact@v4
         with:
-          name: Vihvater-universal-dmg
+          name: Vihvater-arm64-dmg
           path: Vihvater.dmg
+          compression-level: 0
           if-no-files-found: error
