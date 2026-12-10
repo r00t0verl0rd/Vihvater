@@ -91,7 +91,9 @@ enum VideoCompression: Int, CaseIterable, Sendable {
 // The stream and microphone callbacks share one serial queue. Only that queue
 // mutates the writer; no polling loop or frame copying in the capture path.
 final class Recorder: NSObject, SCStreamOutput, SCStreamDelegate, AVCaptureAudioDataOutputSampleBufferDelegate, @unchecked Sendable {
-    private let queue = DispatchQueue(label: "local.vihvater.media", qos: .userInitiated)
+    // Do not run encoding at an elevated QoS competing with interactive
+    // input, including external tablet drivers such as PenFlow.
+    private let queue = DispatchQueue(label: "local.vihvater.media", qos: .default)
     private let sessionQueue = MicPreview.sessionQueue
     private var stream: SCStream?
     private var mic: AVCaptureSession?
@@ -118,6 +120,49 @@ final class Recorder: NSObject, SCStreamOutput, SCStreamDelegate, AVCaptureAudio
     func start(filter: SCContentFilter, configuration: SCStreamConfiguration,
                bitrate: Int?, fps: Int, container: VideoContainer, codec: VideoCodec,
                compression: VideoCompression, microphone: AVCaptureDevice?, gainDB: Double, url: URL) async throws {
+        if microphone != nil {
+            guard await AVCaptureDevice.requestAccess(for: .audio) else {
+                throw CaptureFailure.message("Разрешите доступ к микрофону в настройках macOS.")
+            }
+        }
+        // Explicit asynchronous dispatch avoids inheriting the caller's
+        // interactive priority during writer/stream and microphone setup.
+        try await withCheckedThrowingContinuation { (c: CheckedContinuation<Void, Error>) in
+            queue.async(qos: .default, flags: .enforceQoS) {
+                do {
+                    let sc = try self.prepare(filter: filter, configuration: configuration,
+                        bitrate: bitrate, fps: fps, container: container, codec: codec,
+                        compression: compression, microphone: microphone, gainDB: gainDB, url: url)
+                    let session = self.mic
+                    sc.startCapture { error in
+                        if let error = error {
+                            self.queue.async(qos: .default, flags: .enforceQoS) {
+                                self.stopping = true
+                                self.writer?.cancelWriting()
+                                try? FileManager.default.removeItem(at: url)
+                                c.resume(throwing: error)
+                            }
+                        } else if let session = session {
+                            self.sessionQueue.async(qos: .default, flags: .enforceQoS) {
+                                session.startRunning()
+                                c.resume()
+                            }
+                        } else {
+                            c.resume()
+                        }
+                    }
+                } catch {
+                    c.resume(throwing: error)
+                }
+            }
+        }
+    }
+
+    // Only called on the media queue, before capture callbacks can arrive.
+    private func prepare(filter: SCContentFilter, configuration: SCStreamConfiguration,
+                         bitrate: Int?, fps: Int, container: VideoContainer, codec: VideoCodec,
+                         compression: VideoCompression, microphone: AVCaptureDevice?, gainDB: Double,
+                         url: URL) throws -> SCStream {
         guard !codec.requiresMOV || container == .mov else {
             throw CaptureFailure.message("Выбранный кодек требует контейнер MOV.")
         }
@@ -142,9 +187,6 @@ final class Recorder: NSObject, SCStreamOutput, SCStreamDelegate, AVCaptureAudio
         var a: AVAssetWriterInput?
         var session: AVCaptureSession?
         if let device = microphone {
-            guard await AVCaptureDevice.requestAccess(for: .audio) else {
-                throw CaptureFailure.message("Разрешите доступ к микрофону в настройках macOS.")
-            }
             let s = AVCaptureSession()
             let input = try AVCaptureDeviceInput(device: device)
             let output = AVCaptureAudioDataOutput()
@@ -169,23 +211,10 @@ final class Recorder: NSObject, SCStreamOutput, SCStreamDelegate, AVCaptureAudio
         let sc = SCStream(filter: filter, configuration: configuration, delegate: self)
         try sc.addStreamOutput(self, type: .screen, sampleHandlerQueue: queue)
         guard w.startWriting() else { throw w.error ?? CaptureFailure.message("Ошибка создания видеофайла.") }
-        queue.sync {
-            writer = w; video = v; audio = a; stream = sc; mic = session; target = url
-            gain = Float(AudioGain.linear(gainDB))
-            frameDuration = CMTime(value:1,timescale:Int32(fps))
-        }
-        do {
-            try await sc.startCapture()
-            if let session = session {
-                await withCheckedContinuation { (c: CheckedContinuation<Void, Never>) in
-                    sessionQueue.async { session.startRunning(); c.resume() }
-                }
-            }
-        } catch {
-            queue.sync { stopping = true; w.cancelWriting() }
-            try? FileManager.default.removeItem(at: url)
-            throw error
-        }
+        writer = w; video = v; audio = a; stream = sc; mic = session; target = url
+        gain = Float(AudioGain.linear(gainDB))
+        frameDuration = CMTime(value:1,timescale:Int32(fps))
+        return sc
     }
 
     private func report(_ error: Error) {
@@ -247,20 +276,32 @@ final class Recorder: NSObject, SCStreamOutput, SCStreamDelegate, AVCaptureAudio
     }
 
     func stop() async throws {
-        let sc = queue.sync { () -> SCStream? in
-            stopping = true
-            return stream
-        }
+        // Do not synchronously wait for a busy encoder or donate the
+        // caller's QoS to it. Preserve the requested stop timestamp.
         let stopTime = CMClockGetTime(CMClockGetHostTimeClock())
-        try? await sc?.stopCapture()
-        let session = queue.sync { mic }
-        if let session = session {
-            await withCheckedContinuation { (c: CheckedContinuation<Void, Never>) in
-                sessionQueue.async { session.stopRunning(); c.resume() }
+        await withCheckedContinuation { (c: CheckedContinuation<Void, Never>) in
+            queue.async(qos: .default, flags: .enforceQoS) {
+                self.stopping = true
+                let session = self.mic
+                let finishCapture: @Sendable () -> Void = {
+                    if let session = session {
+                        self.sessionQueue.async(qos: .default, flags: .enforceQoS) {
+                            session.stopRunning()
+                            c.resume()
+                        }
+                    } else {
+                        c.resume()
+                    }
+                }
+                if let sc = self.stream {
+                    sc.stopCapture { _ in finishCapture() }
+                } else {
+                    finishCapture()
+                }
             }
         }
         try await withCheckedThrowingContinuation { (c: CheckedContinuation<Void, Error>) in
-            queue.async {
+            queue.async(qos: .default, flags: .enforceQoS) {
                 guard let w = self.writer, self.lastVideoPTS != nil else {
                     self.writer?.cancelWriting()
                     if let url = self.target { try? FileManager.default.removeItem(at: url) }
@@ -297,7 +338,7 @@ final class Recorder: NSObject, SCStreamOutput, SCStreamDelegate, AVCaptureAudio
                 // Return to our media queue before accessing the writer;
                 // do not capture the non-Sendable AVAssetWriter in it.
                 w.finishWriting { [self] in
-                    queue.async { [self] in
+                    queue.async(qos: .default, flags: .enforceQoS) { [self] in
                         guard let completedWriter = writer else {
                             c.resume(throwing: CaptureFailure.message("Видеофайл недоступен."))
                             return
