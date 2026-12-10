@@ -182,7 +182,16 @@ fragment float4 ink_present_fragment(FullVertex in [[stage_in]],
         float4 src=strokeSource(in.position.xy,core,halo,u);
         base=u.flags.z>0.5?base*(1.0-src.a):src+base*(1.0-src.a);
     }
-    return base+u.paper*(1.0-base.a);
+    float4 result=base+u.paper*(1.0-base.a);
+    // Quantize only once, at the 8-bit drawable. Screen-space interleaved
+    // gradient noise is stable across frames and shared by RGB and alpha,
+    // preserving premultiplied color (including transparent overlay mode).
+    // Leave untouched paper and fully transparent pixels unchanged.
+    if(base.a>0.0) {
+        float threshold=fract(52.9829189*fract(dot(floor(in.position.xy),float2(0.06711056,0.00583715))));
+        result=floor(clamp(result,0.0,1.0)*255.0+threshold)/255.0;
+    }
+    return result;
 }
 struct GeometryUniforms { float4 viewport; };
 fragment float4 ink_geometry_fragment(FullVertex in [[stage_in]],

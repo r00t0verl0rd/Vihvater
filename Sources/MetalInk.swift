@@ -237,6 +237,12 @@ final class MetalInkStroke {
     }
 }
 
+// Keep committed strokes in high precision; only the drawable is 8-bit.
+private enum InkStorage {
+    static let format:MTLPixelFormat = .rgba16Float
+    static let bytesPerPixel=8
+}
+
 @MainActor
 final class MetalInkRenderer {
     private struct StampUniforms {
@@ -290,7 +296,7 @@ final class MetalInkRenderer {
         let stroke: MetalInkStroke
         let texture: MTLTexture
         let rect: MTLRegion
-        var bytes:Int { texture.width*texture.height*4 }
+        var bytes:Int { texture.width*texture.height*InkStorage.bytesPerPixel }
     }
     private final class Pipelines {
         let device: MTLDevice
@@ -348,8 +354,8 @@ final class MetalInkRenderer {
             downsample=try device.makeComputePipelineState(function:reduce)
             blurHorizontal=try device.makeComputePipelineState(function:horizontal)
             blurVertical=try device.makeComputePipelineState(function:vertical)
-            commit=try pipeline("ink_full_vertex","ink_commit_fragment",.rgba8Unorm,blend:"over")
-            erase=try pipeline("ink_full_vertex","ink_commit_fragment",.rgba8Unorm,blend:"erase")
+            commit=try pipeline("ink_full_vertex","ink_commit_fragment",InkStorage.format,blend:"over")
+            erase=try pipeline("ink_full_vertex","ink_commit_fragment",InkStorage.format,blend:"erase")
             present=try pipeline("ink_full_vertex","ink_present_fragment",.bgra8Unorm)
             geometry=try pipeline("ink_full_vertex","ink_geometry_fragment",.bgra8Unorm,blend:"over")
         }
@@ -381,7 +387,7 @@ final class MetalInkRenderer {
         let c=color.usingColorSpace(.sRGB) ?? NSColor.white
         return SIMD4(Float(c.redComponent),Float(c.greenComponent),Float(c.blueComponent),Float(c.alphaComponent))
     }
-    private func texture(_ w:Int,_ h:Int,format:MTLPixelFormat = .rgba8Unorm,render:Bool=true,compute:Bool=false) -> MTLTexture? {
+    private func texture(_ w:Int,_ h:Int,format:MTLPixelFormat = InkStorage.format,render:Bool=true,compute:Bool=false) -> MTLTexture? {
         let d=MTLTextureDescriptor.texture2DDescriptor(pixelFormat:format,width:w,height:h,mipmapped:false)
         d.storageMode = .private
         d.usage=render ? [.renderTarget,.shaderRead] : [.shaderRead]
@@ -537,7 +543,7 @@ final class MetalInkRenderer {
     }
     private func savePatch(_ stroke:MetalInkStroke,region:MTLRegion,command:MTLCommandBuffer) {
         guard let ink=ink else { return }
-        let w=region.size.width,h=region.size.height,bytes=w*h*4
+        let w=region.size.width,h=region.size.height,bytes=w*h*InkStorage.bytesPerPixel
         guard bytes<=patchBudget else { return }
         while !patches.isEmpty && (patchBytes+bytes>patchBudget || patches.count>=80) {
             patchBytes-=patches.removeFirst().bytes
@@ -748,8 +754,8 @@ final class MetalInkRenderer {
               let image=renderer.ink else {
             throw CaptureFailure.message("Ink regression: GPU allocation")
         }
-        let size=256,row=size*4,bytes=row*size
-        guard let buffer=renderer.device.makeBuffer(length:bytes*8,options:.storageModeShared) else {
+        let size=256,row=size*InkStorage.bytesPerPixel,bytes=row*size
+        guard let buffer=renderer.device.makeBuffer(length:bytes*9,options:.storageModeShared) else {
             throw CaptureFailure.message("Ink regression: readback allocation")
         }
         func snapshot(_ slot:Int) throws {
@@ -794,16 +800,57 @@ final class MetalInkRenderer {
         full.add(from:eraserCenter,radius:20,to:eraserCenter,radius:20)
         renderer.commitStroke(full,command:command)
         try snapshot(7)
+        // Exercise the real 8-bit presentation shader as well as storage.
+        guard let display=renderer.texture(size,size,format:.bgra8Unorm),
+              let mask=renderer.mask,let halo=renderer.halo,
+              let present=command.makeRenderCommandEncoder(descriptor:renderer.pass(display,clear:false)) else {
+            throw CaptureFailure.message("Ink regression: presentation allocation")
+        }
+        var u=CompositeUniforms(color:.zero,paper:.zero,flags:SIMD4(1,0,0,0))
+        present.setRenderPipelineState(renderer.gpu.present)
+        present.setFragmentTexture(image,index:0)
+        present.setFragmentTexture(mask,index:1)
+        present.setFragmentTexture(halo,index:2)
+        present.setFragmentBytes(&u,length:MemoryLayout<CompositeUniforms>.stride,index:0)
+        present.drawPrimitives(type:.triangle,vertexStart:0,vertexCount:3)
+        present.endEncoding()
+        guard let readDisplay=command.makeBlitCommandEncoder() else {
+            throw CaptureFailure.message("Ink regression: presentation readback")
+        }
+        readDisplay.copy(from:display,sourceSlice:0,sourceLevel:0,sourceOrigin:MTLOrigin(x:0,y:0,z:0),
+            sourceSize:MTLSize(width:size,height:size,depth:1),to:buffer,
+            destinationOffset:bytes*8,destinationBytesPerRow:size*4,destinationBytesPerImage:size*size*4)
+        readDisplay.endEncoding()
         command.commit()
         command.waitUntilCompleted()
         try check(command.status == .completed,"GPU command: "+(command.error?.localizedDescription ?? "unknown"))
-        let data=buffer.contents().assumingMemoryBound(to:UInt8.self)
-        func alpha(_ x:Int,_ y:Int,_ slot:Int)->Int { Int(data[slot*bytes+y*row+x*4+3]) }
+        let data=buffer.contents().assumingMemoryBound(to:UInt16.self)
+        func alphaRaw(_ x:Int,_ y:Int,_ slot:Int)->Float {
+            Float(Float16(bitPattern:data[(slot*bytes+y*row+x*InkStorage.bytesPerPixel)/2+3]))
+        }
+        func alpha(_ x:Int,_ y:Int,_ slot:Int)->Int { Int((alphaRaw(x,y,slot)*255).rounded()) }
+        try check((0..<51).contains { x in
+            let a=alphaRaw(x,64,0)
+            return a>0 && a<0.5/255
+        },"committed glow retains sub-8-bit alpha levels")
+        let displayData=buffer.contents().advanced(by:bytes*8).assumingMemoryBound(to:UInt8.self)
+        func displayedAlpha(_ x:Int,_ y:Int)->Int { Int(displayData[(y*size+x)*4+3]) }
+        var ditheredTail=false
+        for y in 32..<96 {
+            for x in 0..<51 {
+                let a=alphaRaw(x,y,0)*255
+                let shown=displayedAlpha(x,y)
+                try check(abs(Float(shown)-a)<=1.001,"presentation stays within one 8-bit level")
+                if a>0 && a<0.5 && shown==1 { ditheredTail=true }
+            }
+        }
+        try check(ditheredTail && displayedAlpha(255,0)==0,"dither preserves faint halo without polluting transparent pixels")
         try check(alpha(64,64,0)>=250,"opaque center")
         let haloLeft=alpha(51,64,0),haloRight=alpha(76,64,0)
         try check(haloLeft>0 && haloLeft<200 && abs(haloLeft-haloRight)<=3,"symmetric soft halo")
         try check(abs(alpha(64,64,1)-128)<=2,"50 percent eraser")
-        try check(alpha(64,64,2)==alpha(64,64,0),"undo restores pixels")
+        try check(alphaRaw(64,64,2)==alphaRaw(64,64,0) &&
+                  (0..<51).allSatisfy { alphaRaw($0,64,2)==alphaRaw($0,64,0) },"undo restores high-precision pixels")
         try check(alpha(128,180,3)==255 && alpha(143,180,3)==255,"uniform test ink")
         let hardEdge=alpha(143,180,4)
         let mediumEdge=alpha(143,180,5)
