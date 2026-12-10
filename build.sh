@@ -3,11 +3,12 @@ set -euo pipefail
 cd "$(dirname "$0")"
 [[ "$(uname -s)" == Darwin ]] || { echo "macOS is required" >&2; exit 1; }
 xcode-select -p >/dev/null 2>&1 || { echo "Run xcode-select --install" >&2; exit 1; }
-make_dmg=1
+make_dmg=0
 for arg in "$@"; do
   case "$arg" in
     --app-only) make_dmg=0 ;;
-    *) echo "Usage: bash build.sh [--app-only]" >&2; exit 2 ;;
+    --dmg) make_dmg=1 ;;
+    *) echo "Usage: bash build.sh [--app-only | --dmg]" >&2; exit 2 ;;
   esac
 done
 # Compile and run all build tools natively, even if Terminal uses Rosetta.

@@ -26,7 +26,7 @@ jobs:
           path: ${{ runner.temp }}/vihvater-swift-modules
           key: vihvater-arm64-modules-v1-${{ steps.toolchain.outputs.fingerprint }}
       - name: Build native ARM64 application and DMG
-        run: VIHVATER_MODULE_CACHE="$RUNNER_TEMP/vihvater-swift-modules" bash build.sh
+        run: VIHVATER_MODULE_CACHE="$RUNNER_TEMP/vihvater-swift-modules" bash build.sh --dmg
       - name: Ink geometry and Metal regression tests
         run: Vihvater.app/Contents/MacOS/Vihvater --test-ink
       - name: Pen settings target/action regression test
