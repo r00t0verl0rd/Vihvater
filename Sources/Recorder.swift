@@ -94,6 +94,9 @@ final class Recorder: NSObject, SCStreamOutput, SCStreamDelegate, AVCaptureAudio
     // Do not run encoding at an elevated QoS competing with interactive
     // input, including external tablet drivers such as PenFlow.
     private let queue = DispatchQueue(label: "local.vihvater.media", qos: .default)
+    // Capture lifecycle work can contend with WindowServer input delivery.
+    // Keep it separate from the real-time sample queue and at utility QoS.
+    private let lifecycleQueue = DispatchQueue(label: "local.vihvater.capture-lifecycle", qos: .utility)
     private let sessionQueue = MicPreview.sessionQueue
     private var stream: SCStream?
     private var mic: AVCaptureSession?
@@ -134,6 +137,7 @@ final class Recorder: NSObject, SCStreamOutput, SCStreamDelegate, AVCaptureAudio
                         bitrate: bitrate, fps: fps, container: container, codec: codec,
                         compression: compression, microphone: microphone, gainDB: gainDB, url: url)
                     let session = self.mic
+                    self.lifecycleQueue.async(qos: .utility, flags: .enforceQoS) {
                     sc.startCapture { error in
                         if let error = error {
                             self.queue.async(qos: .default, flags: .enforceQoS) {
@@ -150,6 +154,7 @@ final class Recorder: NSObject, SCStreamOutput, SCStreamDelegate, AVCaptureAudio
                         } else {
                             c.resume()
                         }
+                    }
                     }
                 } catch {
                     c.resume(throwing: error)
@@ -294,7 +299,9 @@ final class Recorder: NSObject, SCStreamOutput, SCStreamDelegate, AVCaptureAudio
                     }
                 }
                 if let sc = self.stream {
-                    sc.stopCapture { _ in finishCapture() }
+                    self.lifecycleQueue.async(qos: .utility, flags: .enforceQoS) {
+                        sc.stopCapture { _ in finishCapture() }
+                    }
                 } else {
                     finishCapture()
                 }
@@ -302,6 +309,10 @@ final class Recorder: NSObject, SCStreamOutput, SCStreamDelegate, AVCaptureAudio
         }
         try await withCheckedThrowingContinuation { (c: CheckedContinuation<Void, Error>) in
             queue.async(qos: .default, flags: .enforceQoS) {
+                // Capture and microphone have stopped; release their resources
+                // before the writer starts finalizing the file.
+                self.stream = nil
+                self.mic = nil
                 guard let w = self.writer, self.lastVideoPTS != nil else {
                     self.writer?.cancelWriting()
                     if let url = self.target { try? FileManager.default.removeItem(at: url) }
