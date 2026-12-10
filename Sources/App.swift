@@ -31,13 +31,21 @@ final class App: NSObject, NSApplicationDelegate, NSWindowDelegate, NSPopoverDel
     private var micWasOverloaded = false
     private var screenPermissionPending = false
     let mode = NSPopUpButton(), monitor = NSPopUpButton(), microphone = NSPopUpButton()
-    let resolution = NSPopUpButton(), fps = NSPopUpButton(), bitrate = NSPopUpButton()
+    private let resolution = NSSlider(value:100,minValue:1,maxValue:100,target:nil,action:nil)
+    private let resolutionLabel = NSTextField(labelWithString:"100%")
+    let fps = NSPopUpButton(), bitrate = NSPopUpButton()
     private let compression = NSPopUpButton()
     private let container = NSPopUpButton()
     private let codec = NSPopUpButton()
     private var selectedContainer: VideoContainer { VideoContainer(rawValue:container.indexOfSelectedItem) ?? .mp4 }
     private var selectedCodec: VideoCodec { VideoCodec(rawValue:codec.indexOfSelectedItem) ?? .hevc }
-    private let resolutionPercentages = [100,75,50,40,20]
+    private var resolutionPercent: Int { max(1,min(100,Int(resolution.doubleValue.rounded()))) }
+    private static func savedResolutionPercent(_ percent:Int?,legacyIndex:Int?) -> Int {
+        if let percent = percent { return max(1,min(100,percent)) }
+        let legacy = [100,75,50,40,20]
+        let index = max(0,min(legacy.count-1,legacyIndex ?? 0))
+        return legacy[index]
+    }
     private let videoBitrates = VideoBitrate.values
     private var compressionMode: VideoCompression { VideoCompression(rawValue:compression.indexOfSelectedItem) ?? .fast }
     let defaults = UserDefaults.standard
@@ -148,7 +156,17 @@ final class App: NSObject, NSApplicationDelegate, NSWindowDelegate, NSPopoverDel
         penPopover.behavior = .transient
         penPopover.delegate = self
         mode.addItems(withTitles: ["Холст", "Область экрана", "Весь монитор"])
-        resolution.addItems(withTitles: resolutionPercentages.map { $0 == 100 ? "Исходное (100%)" : "\($0)%" })
+        let savedPercent = defaults.object(forKey:"resolutionPercent") == nil ? nil : defaults.integer(forKey:"resolutionPercent")
+        let legacyIndex = defaults.object(forKey:"resolutionScaleIndex") == nil ? nil : defaults.integer(forKey:"resolutionScaleIndex")
+        resolution.integerValue = Self.savedResolutionPercent(savedPercent,legacyIndex:legacyIndex)
+        resolution.target = self; resolution.action = #selector(resolutionChanged(_:))
+        resolution.isContinuous = true
+        resolution.setAccessibilityLabel("Разрешение записи, проценты")
+        resolutionLabel.font = .monospacedDigitSystemFont(ofSize:12,weight:.regular)
+        resolutionLabel.alignment = .right
+        resolutionLabel.widthAnchor.constraint(equalToConstant:48).isActive = true
+        resolutionChanged(resolution)
+        defaults.removeObject(forKey:"resolutionScaleIndex")
         fps.addItems(withTitles: ["15","24","30","60"])
         bitrate.addItems(withTitles: VideoBitrate.titles)
         compression.addItems(withTitles: VideoCompression.allCases.map { $0.title })
@@ -167,7 +185,7 @@ final class App: NSObject, NSApplicationDelegate, NSWindowDelegate, NSPopoverDel
             defaults.set(VideoContainer.mov.rawValue,forKey:"videoContainer")
             defaults.set(VideoCompression.fast.rawValue,forKey:"compressionMode")
         }
-        for (control,key,fallback) in [(mode,"mode",0),(resolution,"resolutionScaleIndex",0),(fps,"fps",2),(bitrate,"bitrate",1),(compression,"compressionMode",0),(container,"videoContainer",0),(codec,"videoCodec",0)] {
+        for (control,key,fallback) in [(mode,"mode",0),(fps,"fps",2),(bitrate,"bitrate",1),(compression,"compressionMode",0),(container,"videoContainer",0),(codec,"videoCodec",0)] {
             let index = defaults.object(forKey: key) == nil ? fallback : defaults.integer(forKey: key)
             control.selectItem(at: max(0,min(control.numberOfItems-1,index)))
             control.target = self; control.action = #selector(changed(_:))
@@ -231,7 +249,10 @@ final class App: NSObject, NSApplicationDelegate, NSWindowDelegate, NSPopoverDel
         let heading = NSTextField(labelWithString: "Настройки записи")
         heading.font = .systemFont(ofSize: 19, weight: .semibold)
         stack.addArrangedSubview(heading)
-        for (label,control) in [("Режим",mode),("Монитор",monitor),("Микрофон",microphone),("Разрешение",resolution),("Кадры в секунду",fps),("Контейнер",container),("Кодек",codec),("Битрейт",bitrate),("Сжатие",compression)] {
+        let resolutionRow = NSStackView(views:[resolution,resolutionLabel])
+        resolutionRow.orientation = .horizontal; resolutionRow.spacing = 12
+        let controls: [(String,NSView)] = [("Режим",mode),("Монитор",monitor),("Микрофон",microphone),("Разрешение",resolutionRow),("Кадры в секунду",fps),("Контейнер",container),("Кодек",codec),("Битрейт",bitrate),("Сжатие",compression)]
+        for (label,control) in controls {
             let title = NSTextField(labelWithString: label)
             title.widthAnchor.constraint(equalToConstant: 145).isActive = true
             control.widthAnchor.constraint(equalToConstant: 240).isActive = true
@@ -472,6 +493,12 @@ final class App: NSObject, NSApplicationDelegate, NSWindowDelegate, NSPopoverDel
         bitrate.isEnabled = enabled && selectedCodec.supportsRateControl
         compression.isEnabled = enabled && selectedCodec.supportsRateControl
     }
+    @objc private func resolutionChanged(_ sender:NSSlider) {
+        let percent = resolutionPercent
+        sender.integerValue = percent
+        resolutionLabel.stringValue = "\(percent)%"
+        defaults.set(percent,forKey:"resolutionPercent")
+    }
     @objc func changed(_ sender: NSPopUpButton) {
         if sender === codec || sender === container {
             syncVideoSettings()
@@ -479,7 +506,7 @@ final class App: NSObject, NSApplicationDelegate, NSWindowDelegate, NSPopoverDel
             defaults.set(selectedCodec.rawValue,forKey:"videoCodec")
         } else {
             // Only persist the setting that changed.
-            for (control,key) in [(mode,"mode"),(resolution,"resolutionScaleIndex"),(fps,"fps"),(bitrate,"bitrate"),(compression,"compressionMode")] where sender === control {
+            for (control,key) in [(mode,"mode"),(fps,"fps"),(bitrate,"bitrate"),(compression,"compressionMode")] where sender === control {
                 defaults.set(control.indexOfSelectedItem,forKey:key)
             }
         }
@@ -1666,7 +1693,8 @@ final class App: NSObject, NSApplicationDelegate, NSWindowDelegate, NSPopoverDel
         busy = value
         if value { closePenSettings() }
         penButton?.isEnabled = !value && !editingPaper
-        for c in [mode,monitor,microphone,resolution,fps,container,codec] { c.isEnabled = !value && !recording }
+        for c in [mode,monitor,microphone,fps,container,codec] { c.isEnabled = !value && !recording }
+        resolution.isEnabled = !value && !recording
         syncVideoSettings()
         stopItem.isEnabled = !value
         updateMicControls()
@@ -1738,7 +1766,7 @@ final class App: NSObject, NSApplicationDelegate, NSWindowDelegate, NSPopoverDel
             } else {
                 source = CGSize(width:captureScreen.frame.width*captureScreen.backingScaleFactor,height:captureScreen.frame.height*captureScreen.backingScaleFactor)
             }
-            let percent = resolutionPercentages[resolution.indexOfSelectedItem]
+            let percent = resolutionPercent
             let (w,h) = outputSize(source,percent:percent)
             let compressionMode = self.compressionMode
             let frameRate = [15,24,30,60][fps.indexOfSelectedItem]
@@ -1844,6 +1872,21 @@ final class App: NSObject, NSApplicationDelegate, NSWindowDelegate, NSPopoverDel
     // Exercise the real toolbar control and its target/action without
     // synthesizing protected global mouse events on CI.
     static func runPenUITest() throws {
+        // Recording scale migration and arbitrary percentages, including both endpoints.
+        guard savedResolutionPercent(nil,legacyIndex:nil) == 100,
+              [100,75,50,40,20].enumerated().allSatisfy({ savedResolutionPercent(nil,legacyIndex:$0.offset) == $0.element }),
+              savedResolutionPercent(37,legacyIndex:0) == 37,
+              savedResolutionPercent(0,legacyIndex:nil) == 1,
+              savedResolutionPercent(101,legacyIndex:nil) == 100 else {
+            throw CaptureFailure.message("Resolution regression: saved percentage or migration")
+        }
+        for percent in 1...100 {
+            let (w,h) = outputSize(CGSize(width:1920,height:1080),percent:percent)
+            guard w == (1920*percent/100)/2*2,h == (1080*percent/100)/2*2,w >= 2,h >= 2 else {
+                throw CaptureFailure.message("Resolution regression: incorrect output at \(percent)%")
+            }
+        }
+        print("Recording resolution percentage and migration tests passed.")
         guard let screen=NSScreen.main else {
             print("Pen UI test skipped: no attached screen.")
             return
